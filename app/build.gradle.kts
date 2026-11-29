@@ -16,13 +16,25 @@ android {
     applicationId = "com.aistudio.soykenplay.txvqen"
     minSdk = 24
     targetSdk = 36
-    versionCode = 29
-    versionName = "29.0"
+    versionCode = 35
+    versionName = "35.0"
 
     buildConfigField(
       "String",
       "BILLING_VERIFY_URL",
       "\"https://us-central1-gen-lang-client-0649889808.cloudfunctions.net/verifyPlaySubscription\""
+    )
+    buildConfigField(
+      "String",
+      "WATCH_PARTY_FUNCTIONS_BASE_URL",
+      "\"https://us-central1-gen-lang-client-0649889808.cloudfunctions.net\""
+    )
+    // Verified Firebase Realtime Database URL (us-central1, project gen-lang-client-0649889808).
+    // WatchPartyRealtimeService also retains automatic fallback to FirebaseApp.options.databaseUrl.
+    buildConfigField(
+      "String",
+      "WATCH_PARTY_RTDB_URL",
+      "\"https://gen-lang-client-0649889808-default-rtdb.firebaseio.com\""
     )
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -119,6 +131,7 @@ dependencies {
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   implementation(libs.firebase.firestore)
+  implementation(libs.firebase.database)
   implementation(libs.firebase.auth)
   implementation(libs.androidx.credentials)
   implementation(libs.androidx.credentials.play.services)

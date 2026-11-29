@@ -9,12 +9,12 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import java.io.BufferedInputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -34,8 +34,8 @@ class CloudflareOkHttpDataSource(
 ) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
 
     class Factory(
-        connectTimeoutMs: Long = 4_500L,
-        readTimeoutMs: Long = 10_000L
+        connectTimeoutMs: Long = 6_000L,
+        readTimeoutMs: Long = 15_000L
     ) : HttpDataSource.Factory {
 
         private val sharedClient: OkHttpClient = CloudflareDns.createHttpClient(
@@ -71,7 +71,11 @@ class CloudflareOkHttpDataSource(
     private val requestProperties = HttpDataSource.RequestProperties()
 
     private var dataSpec: DataSpec? = null
+    @Volatile
+    private var activeCall: Call? = null
+    @Volatile
     private var response: Response? = null
+    @Volatile
     private var responseByteStream: InputStream? = null
     private var resolvedUri: Uri? = null
     private var opened = false
@@ -126,13 +130,16 @@ class CloudflareOkHttpDataSource(
         mergedHeaders.putAll(requestProperties.snapshot)
 
         for ((key, value) in mergedHeaders) {
-            requestBuilder.header(key, value)
+            if (key.isNotBlank() && value.isNotBlank()) {
+                runCatching { requestBuilder.header(key.trim(), value.trim()) }
+            }
         }
 
-        if (!userAgent.isNullOrBlank() &&
+        val safeUserAgent = userAgent?.trim()
+        if (!safeUserAgent.isNullOrEmpty() &&
             mergedHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) }
         ) {
-            requestBuilder.header("User-Agent", userAgent)
+            runCatching { requestBuilder.header("User-Agent", safeUserAgent) }
         }
 
         val position = dataSpec.position
@@ -160,9 +167,20 @@ class CloudflareOkHttpDataSource(
         }
         requestBuilder.method(method, requestBody)
 
+        val call = client.newCall(requestBuilder.build())
+        this.activeCall = call
         val executedResponse = try {
-            client.newCall(requestBuilder.build()).execute()
+            call.execute()
         } catch (e: IOException) {
+            if (this.activeCall === call) {
+                this.activeCall = null
+            }
+            StreamDiagnostics.logHttpFailure(
+                stage = "open_io",
+                rawUrl = urlString,
+                throwable = e,
+                userAgent = safeUserAgent
+            )
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 e,
                 dataSpec,
@@ -171,9 +189,11 @@ class CloudflareOkHttpDataSource(
         }
 
         this.response = executedResponse
-        this.resolvedUri = Uri.parse(executedResponse.request.url.toString())
+        val finalUrlString = executedResponse.request.url.toString()
+        this.resolvedUri = Uri.parse(finalUrlString)
         val responseBody = executedResponse.body
         val responseCode = executedResponse.code
+        val responseContentType = executedResponse.header("Content-Type")
 
         if (!executedResponse.isSuccessful) {
             if (responseCode == 416) {
@@ -197,6 +217,13 @@ class CloudflareOkHttpDataSource(
 
             closeConnectionQuietly()
 
+            StreamDiagnostics.logHttpFailure(
+                stage = "open_http_status",
+                rawUrl = finalUrlString,
+                responseCode = responseCode,
+                userAgent = safeUserAgent
+            )
+
             val cause = if (responseCode == 416) {
                 DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             } else {
@@ -212,6 +239,14 @@ class CloudflareOkHttpDataSource(
             )
         }
 
+        StreamDiagnostics.logHttpOpenSuccess(
+            requestedUrl = urlString,
+            finalUrl = finalUrlString,
+            responseCode = responseCode,
+            contentType = responseContentType,
+            userAgent = safeUserAgent
+        )
+
         val rawStream = responseBody?.byteStream() ?: run {
             closeConnectionQuietly()
             throw HttpDataSource.HttpDataSourceException(
@@ -221,7 +256,7 @@ class CloudflareOkHttpDataSource(
                 HttpDataSource.HttpDataSourceException.TYPE_OPEN
             )
         }
-        this.responseByteStream = BufferedInputStream(rawStream, 128 * 1024)
+        this.responseByteStream = rawStream
 
         // If server ignored our Range request and returned 200 OK instead of 206, skip to requested offset
         val bytesToSkip = if (responseCode == 200 && dataSpec.position != 0L) dataSpec.position else 0L
@@ -265,6 +300,12 @@ class CloudflareOkHttpDataSource(
             stream.read(buffer, offset, maxToRead)
         } catch (e: IOException) {
             val spec = dataSpec ?: DataSpec(Uri.EMPTY)
+            StreamDiagnostics.logHttpFailure(
+                stage = "read_io",
+                rawUrl = (resolvedUri ?: spec.uri).toString(),
+                throwable = e,
+                userAgent = userAgent
+            )
             throw HttpDataSource.HttpDataSourceException.createForIOException(
                 e,
                 spec,
@@ -334,9 +375,14 @@ class CloudflareOkHttpDataSource(
     }
 
     private fun closeConnectionQuietly() {
-        runCatching { responseByteStream?.close() }
+        val callToCancel = activeCall
+        activeCall = null
+        runCatching { callToCancel?.cancel() }
+        val streamToClose = responseByteStream
         responseByteStream = null
-        runCatching { response?.close() }
+        runCatching { streamToClose?.close() }
+        val responseToClose = response
         response = null
+        runCatching { responseToClose?.close() }
     }
 }

@@ -135,31 +135,27 @@ import com.example.data.network.CloudflareDns
 import com.example.data.network.CloudflareOkHttpDataSource
 import com.example.data.network.StallCapStage
 import com.example.data.network.StreamAccelerator
+import com.example.data.network.StreamDiagnostics
+import com.example.data.network.StreamFailureCategory
 import com.example.data.parser.DemoPlaylists
 import com.example.data.parser.M3uParser
 import com.example.data.parser.StreamFormatKind
 import com.example.ui.theme.LiveRed
 import com.example.ui.theme.SoykenGold
 import kotlinx.coroutines.delay
-import java.net.ConnectException
 import java.net.CookieHandler
 import java.net.CookieManager
 import java.net.CookiePolicy
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
-import javax.net.ssl.SSLException
+import java.util.concurrent.atomic.AtomicLong
 
 private const val UA_IPTV_SMARTERS = "IPTVSmartersPlayer"
 private const val UA_TIVIMATE = "TiviMate/4.7.0 (Linux; Android 13)"
 private const val UA_VLC = "VLC/3.0.20 LibVLC/3.0.20"
 private const val UA_ANDROID_CHROME =
     "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-
-// Remembers HTTPS origins whose TLS cert failed (e.g. raw IP panels like https://79.76.50.223)
-// so channel/movie switches skip broken TLS handshakes immediately without delay.
-private val SSL_FAILED_ORIGINS: MutableSet<String> = ConcurrentHashMap.newKeySet()
+internal const val MAX_FAILOVER_ATTEMPTS = 10
+internal const val MAX_TOTAL_STARTUP_MS = 45_000L
 
 // Process-wide flag flipped if Android's MediaResourceManager ever reclaims a hardware codec
 // ("E/MediaCodec: Released by resource manager"), ensuring subsequent sessions immediately
@@ -172,7 +168,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private data class StreamCandidate(
+internal data class StreamCandidate(
     val url: String,
     val formatKind: StreamFormatKind,
     val userAgent: String,
@@ -180,7 +176,7 @@ private data class StreamCandidate(
     val isSyntheticFallback: Boolean = false
 )
 
-private fun buildStreamCandidates(rawStreamUrl: String): List<StreamCandidate> {
+internal fun buildStreamCandidates(rawStreamUrl: String): List<StreamCandidate> {
     val requestInfo = M3uParser.extractStreamRequestInfo(rawStreamUrl)
     val endpoints = M3uParser.buildPlaybackEndpoints(rawStreamUrl)
     if (endpoints.isEmpty()) {
@@ -215,13 +211,12 @@ private fun buildStreamCandidates(rawStreamUrl: String): List<StreamCandidate> {
     val alternateUserAgents = buildList {
         add(UA_ANDROID_CHROME)
         if (defaultPrimaryUa != UA_IPTV_SMARTERS) add(UA_IPTV_SMARTERS)
-        add(UA_TIVIMATE)
         if (defaultPrimaryUa != UA_VLC) add(UA_VLC)
-    }.distinct()
+    }.distinct().take(2)
 
     val candidates = mutableListOf<StreamCandidate>()
 
-    // Pass 1: Try all format, protocol, and port endpoints using the primary IPTV User-Agent
+    // Pass 1: Try the exact original stream URL and same-URL format endpoints with the primary IPTV User-Agent
     for (endpoint in endpoints) {
         candidates.add(
             StreamCandidate(
@@ -234,12 +229,12 @@ private fun buildStreamCandidates(rawStreamUrl: String): List<StreamCandidate> {
         )
     }
 
-    // Pass 2: Alternate User-Agents across BOTH https:// and http:// core endpoints (including
-    // Referer + Origin headers on Chrome Android for Turkish/global CDN streams that 404/403 without Referer)
-    val coreEndpointsForAltUa = (
-        endpoints.filter { !it.isSyntheticFallback } +
-            endpoints.filter { it.isSyntheticFallback && it.url.startsWith("http://", ignoreCase = true) }
-        ).distinctBy { it.url to it.formatKind }.take(10)
+    // Pass 2: Alternate User-Agents strictly on the original endpoint(s) without mutating URL or scheme
+    val coreEndpointsForAltUa = endpoints
+        .filter { !it.isSyntheticFallback }
+        .ifEmpty { endpoints.take(1) }
+        .distinctBy { it.url to it.formatKind }
+        .take(2)
 
     for (ua in alternateUserAgents) {
         for (endpoint in coreEndpointsForAltUa) {
@@ -263,7 +258,7 @@ private fun buildStreamCandidates(rawStreamUrl: String): List<StreamCandidate> {
                     formatKind = endpoint.formatKind,
                     userAgent = ua,
                     customHeaders = headersForUa,
-                    isSyntheticFallback = endpoint.isSyntheticFallback
+                    isSyntheticFallback = true
                 )
             )
         }
@@ -286,58 +281,11 @@ private fun extractOrigin(url: String): String? {
     return if (pathStart == -1) url.lowercase() else url.substring(0, pathStart).lowercase()
 }
 
-@OptIn(UnstableApi::class)
-private fun Throwable?.findHttpStatusCode(): Int? {
-    var cur = this
-    while (cur != null) {
-        if (cur is HttpDataSource.InvalidResponseCodeException) {
-            return cur.responseCode
-        }
-        cur = cur.cause
-    }
-    return null
-}
-
-private fun Throwable?.hasSslError(): Boolean {
-    var cur = this
-    while (cur != null) {
-        val cls = cur.javaClass.name
-        if (cur is SSLException ||
-            cls.contains("SSL", ignoreCase = true) ||
-            cls.contains("CertPath", ignoreCase = true)
-        ) {
-            return true
-        }
-        cur = cur.cause
-    }
-    return false
-}
-
-private fun Throwable?.hasDnsError(): Boolean {
-    var cur = this
-    while (cur != null) {
-        if (cur is UnknownHostException) return true
-        cur = cur.cause
-    }
-    return false
-}
-
-private fun Throwable?.hasConnectRefusedError(): Boolean {
-    var cur = this
-    while (cur != null) {
-        if (cur is ConnectException) return true
-        cur = cur.cause
-    }
-    return false
-}
-
-private fun Throwable?.hasTimeoutError(): Boolean {
-    var cur = this
-    while (cur != null) {
-        if (cur is SocketTimeoutException) return true
-        cur = cur.cause
-    }
-    return false
+internal fun isAlternatePortCandidate(rawStreamUrl: String, candidateUrl: String): Boolean {
+    val cleanOriginal = M3uParser.extractStreamRequestInfo(rawStreamUrl).cleanUrl
+    val origPort = StreamAccelerator.extractSchemeAndPort(cleanOriginal)?.second ?: -1
+    val candPort = StreamAccelerator.extractSchemeAndPort(candidateUrl)?.second ?: -1
+    return candPort != -1 && candPort != origPort
 }
 
 @OptIn(UnstableApi::class)
@@ -506,12 +454,24 @@ internal class LiveRedirectSession {
     @Volatile
     var manifestOpenedSuccessfully: Boolean = false
 
+    @Volatile
+    var lastContentType: String? = null
+
+    val httpOpenedSuccessfully = AtomicBoolean(false)
+
+    val receivedMediaBytes = AtomicLong(0L)
+
+    fun hasReceivedBytes(): Boolean = receivedMediaBytes.get() > 0L
+
     fun resetForManifest(manifestUri: Uri?) {
         entryManifestUri = manifestUri
         pinnedRedirectUri = null
         activeRedirectUri = null
         entryAuthQuery = manifestUri?.encodedQuery?.takeIf { it.isNotBlank() }
         manifestOpenedSuccessfully = false
+        lastContentType = null
+        httpOpenedSuccessfully.set(false)
+        receivedMediaBytes.set(0L)
     }
 
     fun clearRedirectCache() {
@@ -557,6 +517,14 @@ private class LiveTokenRefreshDataSource(
 
         return try {
             val length = delegate.open(effectiveSpec)
+            session.httpOpenedSuccessfully.set(true)
+            val contentTypeHeader = delegate.responseHeaders.entries
+                .firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }
+                ?.value
+                ?.firstOrNull()
+            if (!contentTypeHeader.isNullOrBlank()) {
+                session.lastContentType = contentTypeHeader
+            }
             val resolved = delegate.uri
             if (entry != null && dataSpec.uri == entry) {
                 session.manifestOpenedSuccessfully = true
@@ -611,7 +579,11 @@ private class LiveTokenRefreshDataSource(
     }
 
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-        return delegate.read(buffer, offset, length)
+        val count = delegate.read(buffer, offset, length)
+        if (count > 0) {
+            session.receivedMediaBytes.addAndGet(count.toLong())
+        }
+        return count
     }
 
     override fun getUri(): Uri? = delegate.uri
@@ -705,6 +677,8 @@ fun VideoPlayer(
     var hasError by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
     var isUnknownHostError by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
     var isContainerError by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
+    var isSslErrorState by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
+    var errorTitle by remember(channel.id, channel.streamUrl) { mutableStateOf<String?>(null) }
     var errorMessage by remember(channel.id, channel.streamUrl) { mutableStateOf<String?>(null) }
     var isPlaying by remember(channel.id, channel.streamUrl) { mutableStateOf(true) }
     var shouldAutoPlay by remember(channel.id, channel.streamUrl) { mutableStateOf(true) }
@@ -715,24 +689,20 @@ fun VideoPlayer(
     val streamCandidates = remember(channel.id, channel.streamUrl) {
         buildStreamCandidates(channel.streamUrl)
     }
-    val initialCandidateIdx = remember(channel.id, channel.streamUrl, streamCandidates) {
-        streamCandidates.indexOfFirst { c ->
-            val origin = extractOrigin(c.url)
-            origin == null || origin !in SSL_FAILED_ORIGINS
-        }.let { if (it >= 0) it else 0 }
-    }
     var candidateIndex by remember(channel.id, channel.streamUrl) {
-        mutableIntStateOf(initialCandidateIdx)
+        mutableIntStateOf(0)
     }
     var overrideTestUri by remember(channel.id, channel.streamUrl) { mutableStateOf<String?>(null) }
     var probedCandidate by remember(channel.id, channel.streamUrl) { mutableStateOf<StreamCandidate?>(null) }
     var isRunningDeepProbe by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
     var didRunDeepProbe by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
+    var pendingFinalErrorTitle by remember(channel.id, channel.streamUrl) { mutableStateOf<String?>(null) }
     var pendingFinalErrorMessage by remember(channel.id, channel.streamUrl) { mutableStateOf<String?>(null) }
 
     val failedOrigins = remember(channel.id, channel.streamUrl) { mutableSetOf<String>() }
     val failedHosts = remember(channel.id, channel.streamUrl) { mutableSetOf<String>() }
     val liveHttpOrigins = remember(channel.id, channel.streamUrl) { mutableSetOf<String>() }
+    val originTimeoutCounts = remember(channel.id, channel.streamUrl) { mutableMapOf<String, Int>() }
     val failedUrlUserAgents = remember(channel.id, channel.streamUrl) {
         mutableSetOf<Pair<String, String>>()
     }
@@ -740,6 +710,13 @@ fun VideoPlayer(
         mutableSetOf<Pair<String, StreamFormatKind>>()
     }
     var lastHttpStatusCode by remember(channel.id, channel.streamUrl) { mutableStateOf<Int?>(null) }
+    var failoverAttempts by remember(channel.id, channel.streamUrl) { mutableIntStateOf(0) }
+    var loadAttemptStartMs by remember(channel.id, channel.streamUrl) {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    var loadingStatusText by remember(channel.id, channel.streamUrl) {
+        mutableStateOf("Yayına bağlanılıyor...")
+    }
 
     var lifecycleSessionKey by remember(channel.id, channel.streamUrl) { mutableIntStateOf(0) }
     var stoppedInBackground by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
@@ -791,7 +768,7 @@ fun VideoPlayer(
         val origin = extractOrigin(c.url)
         val host = CloudflareDns.extractHostFromUrl(c.url)?.lowercase()
         return (host == null || host !in failedHosts) &&
-            (origin == null || (origin !in failedOrigins && origin !in SSL_FAILED_ORIGINS)) &&
+            (origin == null || origin !in failedOrigins) &&
             (c.url to c.userAgent) !in failedUrlUserAgents &&
             (c.url to c.formatKind) !in failedUrlFormats
     }
@@ -840,14 +817,13 @@ fun VideoPlayer(
     // Powered by CloudflareOkHttpDataSource -> CloudflareDns (1dot1dot1dot1.cloudflare-dns.com)
     val httpDataSourceFactory = remember {
         CloudflareOkHttpDataSource.Factory(
-            connectTimeoutMs = 4_500L,
-            readTimeoutMs = 10_000L
+            connectTimeoutMs = 6_000L,
+            readTimeoutMs = 15_000L
         ).apply {
             setUserAgent(UA_IPTV_SMARTERS)
             setDefaultRequestProperties(
                 mapOf(
-                    "Accept" to "*/*",
-                    "Connection" to "keep-alive"
+                    "Accept" to "*/*"
                 )
             )
         }
@@ -919,7 +895,8 @@ fun VideoPlayer(
                 buildUponParameters()
                     .setViewportSizeToPhysicalDisplaySize(context, true)
                     .setMaxVideoSize(1920, 1080)
-                    .setExceedRendererCapabilitiesIfNecessary(false)
+                    .setExceedVideoConstraintsIfNecessary(true)
+                    .setExceedRendererCapabilitiesIfNecessary(true)
             )
         }
     }
@@ -1048,7 +1025,8 @@ fun VideoPlayer(
         val builder = trackSelector.buildUponParameters()
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, videoDisabled)
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-            .setExceedRendererCapabilitiesIfNecessary(false)
+            .setExceedVideoConstraintsIfNecessary(true)
+            .setExceedRendererCapabilitiesIfNecessary(true)
 
         if (videoDisabled) {
             trackSelector.setParameters(builder)
@@ -1254,6 +1232,7 @@ fun VideoPlayer(
     // Deep HTTP/Binary/HTML-Embed stream probe rescue when direct ExoPlayer candidates return 404/403/unsupported
     LaunchedEffect(channel.id, channel.streamUrl, isRunningDeepProbe) {
         if (!isRunningDeepProbe) return@LaunchedEffect
+        loadingStatusText = "Yayın kaynağı taranıyor..."
         exoPlayer.stop()
         val probeResult = StreamProbe.resolveFallbackStream(context, channel.streamUrl)
         isRunningDeepProbe = false
@@ -1261,6 +1240,7 @@ fun VideoPlayer(
         if (resolved != null) {
             hasError = false
             isBuffering = true
+            loadingStatusText = "Yayın açılıyor..."
             probedCandidate = StreamCandidate(
                 url = resolved.url,
                 formatKind = resolved.formatKind,
@@ -1269,15 +1249,29 @@ fun VideoPlayer(
                 isSyntheticFallback = false
             )
         } else {
+            val sslDiag = probeResult.sslDiagnosis
             val statusCode = probeResult.confirmedHttpStatus ?: lastHttpStatusCode
             hasError = true
             isBuffering = false
-            errorMessage = when {
-                statusCode == 404 || statusCode == 410 ->
-                    "Yayın akışı sunucuda bulunamadı (HTTP $statusCode). Kanal geçici olarak çevrimdışı veya yayın adresi değişmiş olabilir."
-                statusCode == 401 || statusCode == 403 ->
-                    "Sunucu erişimi reddetti (HTTP $statusCode). Abonelik süresi dolmuş, hesap başka cihazda aktif veya yayın erişime kapalı olabilir."
-                else -> pendingFinalErrorMessage ?: "Yayın bağlantısı kurulamadı."
+            if (sslDiag != null) {
+                isSslErrorState = true
+                isContainerError = false
+                isUnknownHostError = false
+                errorTitle = sslDiag.title
+                errorMessage = sslDiag.userMessage
+            } else {
+                isSslErrorState = false
+                errorTitle = when {
+                    statusCode != null -> "Sunucu Hatası (HTTP $statusCode)"
+                    else -> pendingFinalErrorTitle
+                }
+                errorMessage = when {
+                    statusCode == 404 || statusCode == 410 ->
+                        "Yayın akışı sunucuda bulunamadı (HTTP $statusCode). Kanal geçici olarak çevrimdışı veya yayın adresi değişmiş olabilir."
+                    statusCode == 401 || statusCode == 403 ->
+                        "Sunucu erişimi reddetti (HTTP $statusCode). Abonelik süresi dolmuş, hesap başka cihazda aktif veya yayın erişime kapalı olabilir."
+                    else -> pendingFinalErrorMessage ?: "Yayın bağlantısı kurulamadı."
+                }
             }
         }
     }
@@ -1321,7 +1315,6 @@ fun VideoPlayer(
         httpDataSourceFactory.setUserAgent(activeCandidate.userAgent)
         val requestHeaders = buildMap {
             put("Accept", "*/*")
-            put("Connection", "keep-alive")
             if (overrideTestUri == null) {
                 putAll(activeCandidate.customHeaders)
             }
@@ -1342,6 +1335,13 @@ fun VideoPlayer(
             }
         }
 
+        loadingStatusText = when {
+            overrideTestUri != null -> "Test yayını açılıyor..."
+            probedCandidate != null -> "Yayın açılıyor..."
+            failoverAttempts == 0 -> "Yayına bağlanılıyor..."
+            else -> "Alternatif akış deneniyor..."
+        }
+
         val mediaItem = buildMediaItem(targetUri, targetFormat)
         exoPlayer.volume = if (pendingResumeSeekMs >= 3_000L) 0f else 1f
         exoPlayer.playWhenReady = shouldAutoPlay
@@ -1356,21 +1356,44 @@ fun VideoPlayer(
         }
         exoPlayer.prepare()
 
-        // Preparation Watchdog: prevents infinite loading spinner if an IPTV endpoint accepts the
-        // HTTP socket (200 OK) and hangs with 0 HLS segments or 0 media packets.
+        // Smart Preparation Watchdog:
+        // - Gives primary, HTTP-downgrade, .ts, and same-port candidates a full 12s window
+        //   (automatically extended to 22s once HTTP 200 OK or media bytes arrive, accommodating
+        //   on-demand Xtream/XUI transcoders and 4.5G mobile links!).
+        // - Fails unrequested alternate port guesses (:8080, :8000, :25461) fast (5.5s).
+        val isAltPortCandidate = overrideTestUri == null &&
+            probedCandidate == null &&
+            isAlternatePortCandidate(channel.streamUrl, activeCandidate.url)
         val hasMoreCandidates = overrideTestUri == null &&
             probedCandidate == null &&
+            failoverAttempts < MAX_FAILOVER_ATTEMPTS &&
             pickNextCandidateIndex(candidateIndex) != null
-        val watchdogTimeoutMs = if (overrideTestUri != null || probedCandidate != null) {
-            14_000L
-        } else if (hasMoreCandidates) {
-            5_500L
-        } else {
-            14_000L
+        val baseWatchdogTimeoutMs = when {
+            overrideTestUri != null || probedCandidate != null -> 20_000L
+            !hasMoreCandidates -> 18_000L
+            !isAltPortCandidate -> 12_000L
+            else -> 5_500L
         }
 
         var elapsedMs = 0L
-        while (elapsedMs < watchdogTimeoutMs && !hasReachedReady && !hasError && !isRunningDeepProbe) {
+        while (!hasReachedReady && !hasError && !isRunningDeepProbe) {
+            val hasHttp200 = liveRedirectSession.httpOpenedSuccessfully.get() ||
+                liveRedirectSession.manifestOpenedSuccessfully
+            val hasBytes = liveRedirectSession.hasReceivedBytes()
+            if (hasHttp200 || hasBytes) {
+                extractOrigin(activeCandidate.url)?.let { liveHttpOrigins.add(it) }
+            }
+            val effectiveWatchdogMs = if (hasHttp200 || hasBytes) {
+                maxOf(baseWatchdogTimeoutMs, 22_000L)
+            } else {
+                baseWatchdogTimeoutMs
+            }
+            if (elapsedMs >= effectiveWatchdogMs) break
+            if (hasBytes && elapsedMs >= 2_000L) {
+                loadingStatusText = "Yayın tamponlanıyor..."
+            } else if (hasHttp200 && elapsedMs >= 2_500L) {
+                loadingStatusText = "Yayın hazırlanıyor..."
+            }
             delay(500)
             elapsedMs += 500
             if (elapsedMs == 1_500L && exoPlayer.volume < 1f && pendingResumeSeekMs == 0L) {
@@ -1379,26 +1402,77 @@ fun VideoPlayer(
         }
 
         if (!hasReachedReady && !hasError && !isRunningDeepProbe) {
+            StreamDiagnostics.logWatchdogTimeout(
+                rawUrl = targetUri,
+                formatKind = targetFormat,
+                elapsedMs = elapsedMs,
+                httpOpened = liveRedirectSession.httpOpenedSuccessfully.get() ||
+                    liveRedirectSession.manifestOpenedSuccessfully,
+                receivedBytes = liveRedirectSession.receivedMediaBytes.get(),
+                contentType = liveRedirectSession.lastContentType
+            )
             exoPlayer.volume = 1f
+            // Stop ExoPlayer BEFORE advancing so CloudflareOkHttpDataSource cancels the in-flight
+            // OkHttp Call immediately and releases strict 1-connection IPTV server slots.
+            exoPlayer.stop()
+
             if (overrideTestUri == null && probedCandidate == null) {
+                val activeOrigin = extractOrigin(activeCandidate.url)
                 failedUrlFormats.add(activeCandidate.url to activeCandidate.formatKind)
-                val nextIdx = pickNextCandidateIndex(candidateIndex, extractOrigin(activeCandidate.url))
+
+                if (activeOrigin != null &&
+                    activeOrigin !in liveHttpOrigins &&
+                    !liveRedirectSession.httpOpenedSuccessfully.get() &&
+                    !liveRedirectSession.hasReceivedBytes()
+                ) {
+                    val timeoutCount = (originTimeoutCounts[activeOrigin] ?: 0) + 1
+                    originTimeoutCounts[activeOrigin] = timeoutCount
+                    if (isAltPortCandidate || timeoutCount >= 3) {
+                        failedOrigins.add(activeOrigin)
+                    }
+                }
+
+                val withinBudget = failoverAttempts < MAX_FAILOVER_ATTEMPTS &&
+                    (System.currentTimeMillis() - loadAttemptStartMs) < MAX_TOTAL_STARTUP_MS
+                val nextIdx = if (withinBudget) {
+                    pickNextCandidateIndex(candidateIndex, activeOrigin)
+                } else {
+                    null
+                }
+
                 if (nextIdx != null) {
+                    failoverAttempts++
+                    // Brief TCP FIN settle window so 1-connection IPTV panels free the previous slot
+                    delay(200)
                     candidateIndex = nextIdx
                     return@LaunchedEffect
                 }
-                if (!didRunDeepProbe) {
+                if (!didRunDeepProbe && failedHosts.isEmpty() && lastHttpStatusCode != 429) {
                     didRunDeepProbe = true
+                    pendingFinalErrorTitle = "Bağlantı Zaman Aşımı"
                     pendingFinalErrorMessage =
                         "Yayın sunucusu zamanında medya akışı göndermedi. Kanal çevrimdışı veya yoğun olabilir."
                     isRunningDeepProbe = true
                     return@LaunchedEffect
                 }
             }
-            exoPlayer.stop()
             isBuffering = false
             hasError = true
-            errorMessage = "Yayın sunucusu zamanında medya akışı göndermedi. Kanal çevrimdışı veya yoğun olabilir."
+            isSslErrorState = false
+            isContainerError = false
+            isUnknownHostError = false
+            errorTitle = when (val status = lastHttpStatusCode) {
+                null -> "Bağlantı Zaman Aşımı"
+                else -> "Sunucu Hatası (HTTP $status)"
+            }
+            errorMessage = when (val status = lastHttpStatusCode) {
+                401, 403 ->
+                    "Sunucu erişimi reddetti (HTTP $status). Abonelik süresi dolmuş, hesap başka cihazda aktif veya yayın erişime kapalı olabilir."
+                404, 410 ->
+                    "Yayın akışı sunucuda bulunamadı (HTTP $status). Kanal geçici olarak çevrimdışı veya yayın adresi değişmiş olabilir."
+                else ->
+                    "Yayın sunucusu zamanında yanıt vermedi. Bağlantınız kesilmiş, sunucu yoğun veya kanal çevrimdışı olabilir."
+            }
         }
     }
 
@@ -1546,6 +1620,8 @@ fun VideoPlayer(
                         hasError = false
                         isUnknownHostError = false
                         isContainerError = false
+                        isSslErrorState = false
+                        errorTitle = null
                         errorMessage = null
                         if (overrideTestUri == null) {
                             val working = probedCandidate
@@ -1704,7 +1780,7 @@ fun VideoPlayer(
 
                 val activeCandidate = probedCandidate
                     ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }
-                val httpStatus = error.findHttpStatusCode()
+                val httpStatus = StreamDiagnostics.findHttpStatusCode(error)
                 if (httpStatus != null) {
                     extractOrigin(activeCandidate.url)?.let { liveHttpOrigins.add(it) }
                     if (lastHttpStatusCode == null || !activeCandidate.isSyntheticFallback ||
@@ -1714,20 +1790,39 @@ fun VideoPlayer(
                     }
                 }
 
-                val isContainerOrManifest =
-                    error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
-                        error.errorCodeName.contains("CONTAINER_UNSUPPORTED", ignoreCase = true) ||
-                        error.errorCodeName.contains("MANIFEST_MALFORMED", ignoreCase = true) ||
-                        error.message?.contains("None of the available extractors", ignoreCase = true) == true ||
-                        error.message?.contains("#EXTM3U", ignoreCase = true) == true
+                val diagnosis = StreamDiagnostics.classifyThrowable(
+                    throwable = error,
+                    errorCode = error.errorCode,
+                    errorCodeName = error.errorCodeName,
+                    fallbackHttpStatus = lastHttpStatusCode
+                )
+                StreamDiagnostics.logPlaybackFailure(
+                    error = error,
+                    diagnosis = diagnosis,
+                    rawUrl = activeCandidate.url,
+                    formatKind = activeCandidate.formatKind,
+                    userAgent = activeCandidate.userAgent,
+                    contentType = liveRedirectSession.lastContentType,
+                    attemptIndex = failoverAttempts
+                )
 
-                val isDnsError = error.hasDnsError()
-                val isSslError = error.hasSslError()
-                val isConnectRefused = error.hasConnectRefusedError()
-                val isTimeout = error.hasTimeoutError() ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+                val isContainerOrManifest = diagnosis.isContainerOrManifest
+                val isDnsError = diagnosis.isDnsError
+                val isSslError = diagnosis.isSslError
+                val isConnectRefused = diagnosis.isConnectRefused
+                val isTimeout = diagnosis.isTimeout
+
+                // Never bypass or downgrade HTTPS on SSL/TLS certificate errors; report exact cause immediately.
+                if (isSslError && overrideTestUri == null) {
+                    hasError = true
+                    isBuffering = false
+                    isSslErrorState = true
+                    isContainerError = false
+                    isUnknownHostError = false
+                    errorTitle = diagnosis.title
+                    errorMessage = diagnosis.userMessage
+                    return
+                }
 
                 // Recover from HTTP 416 Range Not Satisfiable on progressive VOD seeks
                 if (overrideTestUri == null && httpStatus == 416 && pendingResumeSeekMs > 0L) {
@@ -1760,28 +1855,32 @@ fun VideoPlayer(
                     return
                 }
 
-                // Multi-stage automatic failover across HLS, MPEG-TS, DASH, ports, HTTP/HTTPS, and User-Agents
-                if (overrideTestUri == null && probedCandidate == null) {
+                // Multi-stage automatic failover on the SAME original URL across format & User-Agent
+                // Strictly bounded by MAX_FAILOVER_ATTEMPTS and MAX_TOTAL_STARTUP_MS so dead links never spin forever
+                if (overrideTestUri == null && probedCandidate == null && httpStatus != 429) {
                     val activeOrigin = extractOrigin(activeCandidate.url)
                     val activeHost = CloudflareDns.extractHostFromUrl(activeCandidate.url)?.lowercase()
 
                     if (isDnsError && activeHost != null) {
                         failedHosts.add(activeHost)
-                    } else if (isSslError && activeOrigin != null) {
-                        failedOrigins.add(activeOrigin)
-                        if (activeOrigin.startsWith("https://")) {
-                            SSL_FAILED_ORIGINS.add(activeOrigin)
-                        }
                     } else if (isConnectRefused && activeOrigin != null) {
                         failedOrigins.add(activeOrigin)
                     } else if (isTimeout) {
                         failedUrlFormats.add(activeCandidate.url to activeCandidate.formatKind)
+                        if (activeOrigin != null && activeOrigin !in liveHttpOrigins) {
+                            val timeoutCount = (originTimeoutCounts[activeOrigin] ?: 0) + 1
+                            originTimeoutCounts[activeOrigin] = timeoutCount
+                            val isAltPort = isAlternatePortCandidate(channel.streamUrl, activeCandidate.url)
+                            if (isAltPort || timeoutCount >= 3) {
+                                failedOrigins.add(activeOrigin)
+                            }
+                        }
                     }
 
                     if (httpStatus != null) {
-                        if (httpStatus in setOf(400, 404, 405, 410) || httpStatus in 500..599) {
-                            // Scope 404 to (url, userAgent) so alternate User-Agents + Referer still test
-                            // servers that stealth-block specific User-Agents with HTTP 404!
+                        if (httpStatus in setOf(400, 401, 403, 404, 405, 410) || httpStatus in 500..599) {
+                            // Scope HTTP failure to (url, userAgent) so alternate User-Agents + Referer
+                            // still test servers that block specific User-Agents without infinite loops.
                             failedUrlUserAgents.add(activeCandidate.url to activeCandidate.userAgent)
                         }
                     }
@@ -1790,8 +1889,38 @@ fun VideoPlayer(
                         failedUrlFormats.add(activeCandidate.url to activeCandidate.formatKind)
                     }
 
-                    val nextIdx = pickNextCandidateIndex(candidateIndex, activeOrigin)
+                    val withinBudget = failoverAttempts < MAX_FAILOVER_ATTEMPTS &&
+                        (System.currentTimeMillis() - loadAttemptStartMs) < MAX_TOTAL_STARTUP_MS
+
+                    // If server returned a Content-Type that points to a different ExoPlayer format
+                    // (e.g. .ts URL serving application/vnd.apple.mpegurl or .m3u8 serving video/mp2t),
+                    // jump directly to that same-URL format candidate.
+                    val contentTypeMatchedIdx = if (withinBudget && isContainerOrManifest) {
+                        val hintedFormat = StreamDiagnostics.detectFormatFromUrlAndContentType(
+                            activeCandidate.url,
+                            liveRedirectSession.lastContentType
+                        )
+                        if (hintedFormat != activeCandidate.formatKind) {
+                            streamCandidates.indices.firstOrNull { idx ->
+                                val c = streamCandidates[idx]
+                                isCandidateEligible(idx) &&
+                                    c.url == activeCandidate.url &&
+                                    c.formatKind == hintedFormat
+                            }
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+
+                    val nextIdx = contentTypeMatchedIdx ?: if (withinBudget) {
+                        pickNextCandidateIndex(candidateIndex, activeOrigin)
+                    } else {
+                        null
+                    }
                     if (nextIdx != null) {
+                        failoverAttempts++
                         hasError = false
                         isBuffering = true
                         candidateIndex = nextIdx
@@ -1799,35 +1928,21 @@ fun VideoPlayer(
                     }
                 }
 
-                val isNetworkOrDns = isDnsError || isConnectRefused || isTimeout ||
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-                    error.errorCodeName.contains("NETWORK", ignoreCase = true)
+                val statusCode = diagnosis.httpStatusCode ?: lastHttpStatusCode
 
-                val statusCode = httpStatus ?: lastHttpStatusCode
-                val computedMessage = when {
-                    statusCode == 401 || statusCode == 403 ->
-                        "Sunucu erişimi reddetti (HTTP $statusCode). Abonelik süresi dolmuş, hesap başka cihazda aktif veya yayın erişime kapalı olabilir."
-                    statusCode == 404 || statusCode == 410 ->
-                        "Yayın akışı sunucuda bulunamadı (HTTP $statusCode). Kanal geçici olarak çevrimdışı veya yayın adresi değişmiş olabilir."
-                    statusCode == 429 ->
-                        "Çok fazla bağlantı isteği (HTTP 429). Lütfen birkaç saniye bekleyip yeniden deneyin."
-                    statusCode != null && statusCode in 500..599 ->
-                        "Yayın sunucusunda geçici arıza (HTTP $statusCode). Sunucu şu anda yanıt veremiyor."
-                    statusCode != null ->
-                        "Sunucu yanıt hatası (HTTP $statusCode - ${error.errorCodeName}). Yayın şu anda kullanılamıyor."
-                    isContainerOrManifest ->
-                        "Yayın formatı desteklenmiyor (${error.errorCodeName}). Kaynak sunucu geçerli bir video akışı döndürmedi."
-                    isNetworkOrDns ->
-                        "Yayın sunucusuna ulaşılamıyor. İnternet bağlantısı kesilmiş veya yayın çevrimdışı olabilir."
-                    else ->
-                        "Yayın oynatılamadı (${error.errorCodeName})."
-                }
-
-                // Deep StreamProbe Rescue before displaying any error (extracts binary TS/MP4,
-                // BOM-prefixed HLS, DASH, or HTML/iframe embedded .m3u8 streams)
-                if (overrideTestUri == null && !didRunDeepProbe && !isDnsError) {
+                // Deep StreamProbe Rescue only when the server actually responded over HTTP or returned
+                // a container/manifest mismatch (never on SSL, DNS, ConnectRefused, or HTTP 429)
+                val shouldRunDeepProbe = overrideTestUri == null &&
+                    !didRunDeepProbe &&
+                    !isSslError &&
+                    !isDnsError &&
+                    !isConnectRefused &&
+                    statusCode != 429 &&
+                    (liveHttpOrigins.isNotEmpty() || isContainerOrManifest || isTimeout)
+                if (shouldRunDeepProbe) {
                     didRunDeepProbe = true
-                    pendingFinalErrorMessage = computedMessage
+                    pendingFinalErrorTitle = diagnosis.title
+                    pendingFinalErrorMessage = diagnosis.userMessage
                     hasError = false
                     isBuffering = true
                     isRunningDeepProbe = true
@@ -1836,9 +1951,12 @@ fun VideoPlayer(
 
                 hasError = true
                 isBuffering = false
-                isContainerError = isContainerOrManifest && lastHttpStatusCode == null
-                isUnknownHostError = isNetworkOrDns && lastHttpStatusCode == null
-                errorMessage = computedMessage
+                isSslErrorState = isSslError
+                isContainerError = isContainerOrManifest && statusCode == null
+                isUnknownHostError = (isDnsError || diagnosis.category == StreamFailureCategory.NETWORK_IO) &&
+                    statusCode == null
+                errorTitle = diagnosis.title
+                errorMessage = diagnosis.userMessage
             }
 
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -2277,11 +2395,25 @@ fun VideoPlayer(
                     .background(Color.Black.copy(alpha = 0.35f)),
                 contentAlignment = Alignment.Center
             ) {
-                CircularProgressIndicator(
-                    color = SoykenGold,
-                    strokeWidth = 3.dp,
-                    modifier = Modifier.size(48.dp)
-                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = SoykenGold,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(48.dp)
+                    )
+                    if (!isMiniPlayer && !isInPipMode && loadingStatusText.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = loadingStatusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.86f),
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
 
@@ -2320,7 +2452,8 @@ fun VideoPlayer(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Text(
-                        text = when {
+                        text = errorTitle ?: when {
+                            isSslErrorState -> "SSL Sertifika Hatası"
                             isContainerError -> "Format Uyumsuzluğu"
                             isUnknownHostError -> "Ağ Bağlantısı Hatası"
                             else -> "Yayın Yüklenemedi"
@@ -2354,19 +2487,25 @@ fun VideoPlayer(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(SoykenGold)
                                     .clickable {
-                                        SSL_FAILED_ORIGINS.clear()
+                                        CloudflareDns.invalidateHost(channel.streamUrl)
                                         failedOrigins.clear()
                                         failedHosts.clear()
                                         liveHttpOrigins.clear()
+                                        originTimeoutCounts.clear()
                                         failedUrlUserAgents.clear()
                                         failedUrlFormats.clear()
                                         lastHttpStatusCode = null
+                                        failoverAttempts = 0
+                                        loadAttemptStartMs = System.currentTimeMillis()
+                                        loadingStatusText = "Yayına bağlanılıyor..."
                                         overrideTestUri = null
                                         probedCandidate = null
                                         didRunDeepProbe = false
                                         isRunningDeepProbe = false
                                         candidateIndex = 0
                                         hasError = false
+                                        isSslErrorState = false
+                                        errorTitle = null
                                         isBuffering = true
                                         shouldAutoPlay = true
                                         stallRecoveryAttempt = 0
@@ -2377,7 +2516,7 @@ fun VideoPlayer(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "HLS (M3U8) Akışını Yeniden Başlat",
+                                    text = "Yayını Yeniden Başlat",
                                     color = Color.Black,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 11.sp
@@ -2389,19 +2528,25 @@ fun VideoPlayer(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .clickable {
-                                        SSL_FAILED_ORIGINS.clear()
+                                        CloudflareDns.invalidateHost(channel.streamUrl)
                                         failedOrigins.clear()
                                         failedHosts.clear()
                                         liveHttpOrigins.clear()
+                                        originTimeoutCounts.clear()
                                         failedUrlUserAgents.clear()
                                         failedUrlFormats.clear()
                                         lastHttpStatusCode = null
+                                        failoverAttempts = 0
+                                        loadAttemptStartMs = System.currentTimeMillis()
+                                        loadingStatusText = "Yayına bağlanılıyor..."
                                         overrideTestUri = null
                                         probedCandidate = null
                                         didRunDeepProbe = false
                                         isRunningDeepProbe = false
                                         candidateIndex = 0
                                         hasError = false
+                                        isSslErrorState = false
+                                        errorTitle = null
                                         isBuffering = true
                                         shouldAutoPlay = true
                                         stallRecoveryAttempt = 0
@@ -2435,6 +2580,8 @@ fun VideoPlayer(
                                 .background(if (isContainerError) MaterialTheme.colorScheme.surfaceVariant else SoykenGold)
                                 .clickable {
                                     hasError = false
+                                    isSslErrorState = false
+                                    errorTitle = null
                                     isBuffering = true
                                     shouldAutoPlay = true
                                     lastHttpStatusCode = null

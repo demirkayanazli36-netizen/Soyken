@@ -31,7 +31,8 @@ class ExampleUnitTest {
     assertEquals("https://example.com/trt1/stream.m3u8", channels[0].streamUrl)
     assertEquals("Spor TV", channels[1].name)
     assertEquals("Spor", channels[1].category)
-    assertEquals("https://example.com/live/ViP/GaraveliForum/39154.m3u8", channels[1].streamUrl)
+    // Original .ts URL must be preserved verbatim (never forcibly rewritten to .m3u8)
+    assertEquals("https://example.com/live/ViP/GaraveliForum/39154.ts", channels[1].streamUrl)
   }
 
   @Test
@@ -79,57 +80,41 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun testBuildPlaybackEndpointsHlsFirstWithHttpAndTsFallbacks() {
-    val xtreamEndpoints = M3uParser.buildPlaybackEndpoints(
+  fun testBuildPlaybackEndpointsPreservesExactOriginalUrlAndScheme() {
+    // .ts URL must stay .ts with MPEG_TS as primary format and ZERO https->http downgrade
+    val tsEndpoints = M3uParser.buildPlaybackEndpoints(
+      "https://79.76.50.223/live/ViP/GaraveliForum/39154.ts"
+    )
+    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39154.ts", tsEndpoints[0].url)
+    assertEquals(StreamFormatKind.MPEG_TS, tsEndpoints[0].formatKind)
+    assertTrue(tsEndpoints.all { it.url == "https://79.76.50.223/live/ViP/GaraveliForum/39154.ts" })
+    assertTrue(tsEndpoints.none { it.url.startsWith("http://") })
+    assertTrue(tsEndpoints.any { it.formatKind == StreamFormatKind.HLS && it.isSyntheticFallback })
+
+    // .m3u8 URL must stay .m3u8 with HLS as primary format and ZERO https->http downgrade
+    val hlsEndpoints = M3uParser.buildPlaybackEndpoints(
       "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8"
     )
-    // Primary candidate MUST be HLS (.m3u8)
-    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8", xtreamEndpoints[0].url)
-    assertEquals(StreamFormatKind.HLS, xtreamEndpoints[0].formatKind)
-    // Second candidate MUST be HTTP HLS (.m3u8)
-    assertEquals("http://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8", xtreamEndpoints[1].url)
-    assertEquals(StreamFormatKind.HLS, xtreamEndpoints[1].formatKind)
-    // Includes MPEG-TS (.ts) fallback if server returns 404/403 on .m3u8
-    assertTrue(
-      xtreamEndpoints.any {
-        it.url == "https://79.76.50.223/live/ViP/GaraveliForum/39154.ts" &&
-          it.formatKind == StreamFormatKind.MPEG_TS
-      }
-    )
-    // Includes short Xtream path fallback (/ViP/GaraveliForum/39154)
-    assertTrue(
-      xtreamEndpoints.any {
-        it.url == "https://79.76.50.223/ViP/GaraveliForum/39154" &&
-          it.formatKind == StreamFormatKind.AUTO
-      }
-    )
+    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8", hlsEndpoints[0].url)
+    assertEquals(StreamFormatKind.HLS, hlsEndpoints[0].formatKind)
+    assertTrue(hlsEndpoints.all { it.url == "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8" })
+    assertTrue(hlsEndpoints.none { it.url.startsWith("http://") })
 
-    // VOD .mp4 tries universal progressive auto-sniff first, then HLS on the .mp4 URL (for 302 -> #EXTM3U) and .m3u8
+    // .mpd URL must use DASH as primary format
+    val dashEndpoints = M3uParser.buildPlaybackEndpoints(
+      "https://cdn.example.com/live/manifest.mpd"
+    )
+    assertEquals("https://cdn.example.com/live/manifest.mpd", dashEndpoints[0].url)
+    assertEquals(StreamFormatKind.DASH, dashEndpoints[0].formatKind)
+
+    // VOD .mp4 tries universal progressive auto-sniff first, then same-URL HLS/DASH fallbacks
     val vodEndpoints = M3uParser.buildPlaybackEndpoints(
       "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4"
     )
     assertEquals("https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4", vodEndpoints[0].url)
     assertEquals(StreamFormatKind.AUTO, vodEndpoints[0].formatKind)
-    assertEquals("http://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4", vodEndpoints[1].url)
-    assertEquals(StreamFormatKind.AUTO, vodEndpoints[1].formatKind)
-    assertTrue(
-      vodEndpoints.any {
-        it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4" &&
-          it.formatKind == StreamFormatKind.HLS
-      }
-    )
-    assertTrue(
-      vodEndpoints.any {
-        it.url == "http://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4" &&
-          it.formatKind == StreamFormatKind.HLS
-      }
-    )
-    assertTrue(
-      vodEndpoints.any {
-        it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380.m3u8" &&
-          it.formatKind == StreamFormatKind.HLS
-      }
-    )
+    assertTrue(vodEndpoints.all { it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4" })
+    assertTrue(vodEndpoints.any { it.formatKind == StreamFormatKind.HLS })
   }
 
   @Test
@@ -145,13 +130,14 @@ class ExampleUnitTest {
     val parsed = M3uParser.parseString(m3uWithVlcOpts, playlistId = 5L)
     assertEquals(1, parsed.size)
     val info = M3uParser.extractStreamRequestInfo(parsed[0].streamUrl)
-    assertEquals("https://cdn.example.com/live/ch99.m3u8", info.cleanUrl)
+    // Original .ts extension preserved alongside extracted headers
+    assertEquals("https://cdn.example.com/live/ch99.ts", info.cleanUrl)
     assertEquals("CustomIPTV/2.0", info.customUserAgent)
     assertEquals("https://player.example.com/", info.customHeaders["Referer"])
   }
 
   @Test
-  fun testReadableTxtDumpParsingToHls() {
+  fun testReadableTxtDumpParsingPreservesOriginalUrls() {
     val sampleTxt = """
       M3U DOSYASI – OKUNABİLİR METİN DÖKÜMÜ
       Toplam kayıt: 2
@@ -163,14 +149,14 @@ class ExampleUnitTest {
 
       2. BBC One HD
          Kategori: Yabancı / AMAZER
-         Yayın adresi: https://79.76.50.223/live/ViP/GaraveliForum/39157.ts
+         Yayın adresi: https://79.76.50.223/live/ViP/GaraveliForum/39157.m3u8
          Logo adresi: https://amazertv.com/assets/img/channels/channel_bbconehd.png
     """.trimIndent()
 
     val channels = M3uParser.parseString(sampleTxt, playlistId = 2L)
     assertEquals(2, channels.size)
     assertEquals("Animal Planet", channels[0].name)
-    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39155.m3u8", channels[0].streamUrl)
+    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39155.ts", channels[0].streamUrl)
     assertEquals("BBC One HD", channels[1].name)
     assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39157.m3u8", channels[1].streamUrl)
   }
@@ -216,8 +202,8 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun testVodPathsNeverMangledToM3u8AndIncludeFallbacks() {
-    // Extensionless /movie/ and /series/ links must NOT have .m3u8 appended (which triggers HTTP 404 on Xtream)
+  fun testVodPathsNeverMangledAndNoInsecureDowngrades() {
+    // Extensionless /movie/ and /series/ links must NOT have .m3u8 appended
     assertEquals(
       "https://79.76.50.223/movie/ViP/GaraveliForum/21380",
       M3uParser.toHlsStreamUrl("https://79.76.50.223/movie/ViP/GaraveliForum/21380")
@@ -227,71 +213,108 @@ class ExampleUnitTest {
       M3uParser.toHlsStreamUrl("http://iptv.example.com:8080/series/user/pass/55112")
     )
 
-    // Even if a /movie/ URL was previously stored with .m3u8, buildPlaybackEndpoints must generate .mp4, extensionless, and .mkv fallbacks
-    val recoveredMovieEndpoints = M3uParser.buildPlaybackEndpoints(
-      "https://79.76.50.223/movie/ViP/GaraveliForum/21380.m3u8"
+    // buildPlaybackEndpoints must preserve exact URL, port, and scheme without fabricating http:// or ports
+    val movieEndpoints = M3uParser.buildPlaybackEndpoints(
+      "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4"
     )
-    assertTrue(
-      recoveredMovieEndpoints.any {
-        it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4" &&
-          it.formatKind == StreamFormatKind.AUTO
-      }
-    )
-    assertTrue(
-      recoveredMovieEndpoints.any {
-        it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380" &&
-          it.formatKind == StreamFormatKind.AUTO
-      }
-    )
-    assertTrue(
-      recoveredMovieEndpoints.any {
-        it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mkv" &&
-          it.formatKind == StreamFormatKind.AUTO
-      }
-    )
-    assertTrue(
-      recoveredMovieEndpoints.any {
-        it.url == "http://79.76.50.223:8080/movie/ViP/GaraveliForum/21380.mp4"
-      }
-    )
+    assertTrue(movieEndpoints.all { it.url == "https://79.76.50.223/movie/ViP/GaraveliForum/21380.mp4" })
+    assertTrue(movieEndpoints.none { it.url.contains(":8080") })
+    assertTrue(movieEndpoints.none { it.url.startsWith("http://") })
   }
 
   @Test
-  fun testAlternatePortsAndTsFallbacksForHttp404Recovery() {
-    val liveEndpoints = M3uParser.buildPlaybackEndpoints(
-      "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8"
+  fun testStreamDiagnosticsMaskingClassificationAndFormatDetection() {
+    // 1. Credential masking for Xtream paths, Basic Auth, sensitive query params, and pipe headers
+    assertEquals(
+      "https://79.76.50.223/live/***/***/39154.ts",
+      com.example.data.network.StreamDiagnostics.maskStreamUrl(
+        "https://79.76.50.223/live/ViP/GaraveliForum/39154.ts"
+      )
     )
-    // Standard Xtream ports (:8080, :8000, :25461) must be present when port 80/443 returns Nginx default 404
-    assertTrue(
-      liveEndpoints.any {
-        it.url == "http://79.76.50.223:8080/live/ViP/GaraveliForum/39154.m3u8" &&
-          it.formatKind == StreamFormatKind.HLS
-      }
+    assertEquals(
+      "http://panel.example.com:8080/***/***/99812.ts",
+      com.example.data.network.StreamDiagnostics.maskStreamUrl(
+        "http://panel.example.com:8080/myuser/mypass/99812.ts|Authorization=Bearer%20secret"
+      )
     )
-    assertTrue(
-      liveEndpoints.any {
-        it.url == "http://79.76.50.223:8000/live/ViP/GaraveliForum/39154.m3u8" &&
-          it.formatKind == StreamFormatKind.HLS
-      }
+    assertEquals(
+      "https://***:***@cdn.example.com/stream.m3u8?token=***&channel=1",
+      com.example.data.network.StreamDiagnostics.maskStreamUrl(
+        "https://admin:topsecret@cdn.example.com/stream.m3u8?token=abc123&channel=1"
+      )
     )
-    assertTrue(
-      liveEndpoints.any {
-        it.url == "http://79.76.50.223:25461/live/ViP/GaraveliForum/39154.m3u8" &&
-          it.formatKind == StreamFormatKind.HLS
-      }
+
+    // 2. SSLHandshakeException & SSLPeerUnverifiedException classified accurately as SSL_ERROR
+    val sslHandshakeDiag = com.example.data.network.StreamDiagnostics.classifyThrowable(
+      RuntimeException("wrapper", javax.net.ssl.SSLHandshakeException("Chain validation failed"))
     )
-    // Extensionless live path and .ts fallbacks must also be present
-    assertTrue(
-      liveEndpoints.any {
-        it.url == "https://79.76.50.223/live/ViP/GaraveliForum/39154" &&
-          it.formatKind == StreamFormatKind.AUTO
-      }
+    assertEquals(com.example.data.network.StreamFailureCategory.SSL_ERROR, sslHandshakeDiag.category)
+    assertTrue(sslHandshakeDiag.isSslError)
+    assertEquals("SSL Sertifika Hatası", sslHandshakeDiag.title)
+    assertEquals("SSLHandshakeException", sslHandshakeDiag.rootCauseClass)
+
+    val sslHostnameDiag = com.example.data.network.StreamDiagnostics.classifyThrowable(
+      javax.net.ssl.SSLPeerUnverifiedException("Hostname 79.76.50.223 not verified")
     )
-    assertTrue(
-      liveEndpoints.any {
-        it.url == "http://79.76.50.223:8080/live/ViP/GaraveliForum/39154.ts" &&
-          it.formatKind == StreamFormatKind.MPEG_TS
-      }
+    assertEquals(com.example.data.network.StreamFailureCategory.SSL_ERROR, sslHostnameDiag.category)
+    assertTrue(sslHostnameDiag.isSslError)
+    assertTrue(sslHostnameDiag.userMessage.contains("eşleşmiyor"))
+
+    // 3. DNS, ConnectRefused, Timeout, and HTTP status classifications
+    val dnsDiag = com.example.data.network.StreamDiagnostics.classifyThrowable(
+      java.net.UnknownHostException("Unable to resolve host")
+    )
+    assertEquals(com.example.data.network.StreamFailureCategory.DNS_ERROR, dnsDiag.category)
+    assertTrue(dnsDiag.isDnsError)
+
+    val connectDiag = com.example.data.network.StreamDiagnostics.classifyThrowable(
+      java.net.ConnectException("Connection refused")
+    )
+    assertEquals(com.example.data.network.StreamFailureCategory.CONNECT_REFUSED, connectDiag.category)
+    assertTrue(connectDiag.isConnectRefused)
+
+    val timeoutDiag = com.example.data.network.StreamDiagnostics.classifyThrowable(
+      java.net.SocketTimeoutException("Read timed out")
+    )
+    assertEquals(com.example.data.network.StreamFailureCategory.TIMEOUT, timeoutDiag.category)
+    assertTrue(timeoutDiag.isTimeout)
+
+    val http403Diag = com.example.data.network.StreamDiagnostics.classifyThrowable(
+      throwable = null,
+      fallbackHttpStatus = 403
+    )
+    assertEquals(com.example.data.network.StreamFailureCategory.HTTP_ERROR, http403Diag.category)
+    assertEquals(403, http403Diag.httpStatusCode)
+    assertEquals("Sunucu Hatası (HTTP 403)", http403Diag.title)
+
+    // 4. Format detection from URL extension & HTTP Content-Type
+    assertEquals(
+      StreamFormatKind.MPEG_TS,
+      com.example.data.network.StreamDiagnostics.detectFormatFromUrlAndContentType(
+        "https://79.76.50.223/live/user/pass/39154.ts",
+        null
+      )
+    )
+    assertEquals(
+      StreamFormatKind.HLS,
+      com.example.data.network.StreamDiagnostics.detectFormatFromUrlAndContentType(
+        "https://79.76.50.223/live/user/pass/39154.ts",
+        "application/vnd.apple.mpegurl; charset=utf-8"
+      )
+    )
+    assertEquals(
+      StreamFormatKind.MPEG_TS,
+      com.example.data.network.StreamDiagnostics.detectFormatFromUrlAndContentType(
+        "https://79.76.50.223/live/user/pass/39154.m3u8",
+        "video/mp2t"
+      )
+    )
+    assertEquals(
+      StreamFormatKind.DASH,
+      com.example.data.network.StreamDiagnostics.detectFormatFromUrlAndContentType(
+        "https://cdn.example.com/live/stream",
+        "application/dash+xml"
+      )
     )
   }
 
@@ -810,6 +833,60 @@ class ExampleUnitTest {
     assertEquals(5, tomorrowResult.get(java.util.Calendar.MINUTE))
     assertEquals(0, tomorrowResult.get(java.util.Calendar.SECOND))
   }
+
+  @Test
+  fun testBoundedStreamCandidatesAndLiveByteTracking() {
+    com.example.data.network.StreamAccelerator.clearServerProfilesForTesting()
+
+    // .ts stream leads with MPEG_TS on exact URL, with zero https->http downgrade
+    val tsCandidates = com.example.ui.components.buildStreamCandidates(
+      "https://79.76.50.223/live/ViP/GaraveliForum/39154.ts"
+    )
+    assertTrue(tsCandidates.size in 3..10)
+    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39154.ts", tsCandidates.first().url)
+    assertEquals(StreamFormatKind.MPEG_TS, tsCandidates.first().formatKind)
+    assertTrue(tsCandidates.all { it.url == "https://79.76.50.223/live/ViP/GaraveliForum/39154.ts" })
+    assertTrue(tsCandidates.any { it.userAgent.startsWith("Mozilla/") })
+
+    // .m3u8 stream leads with HLS on exact URL, with zero https->http downgrade
+    val hlsCandidates = com.example.ui.components.buildStreamCandidates(
+      "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8"
+    )
+    assertEquals("https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8", hlsCandidates.first().url)
+    assertEquals(StreamFormatKind.HLS, hlsCandidates.first().formatKind)
+    assertTrue(hlsCandidates.all { it.url == "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8" })
+
+    assertTrue(com.example.ui.components.MAX_FAILOVER_ATTEMPTS in 6..12)
+    assertTrue(com.example.ui.components.MAX_TOTAL_STARTUP_MS in 25_000L..60_000L)
+
+    assertFalse(
+      com.example.ui.components.isAlternatePortCandidate(
+        "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8",
+        "http://79.76.50.223/live/ViP/GaraveliForum/39154.ts"
+      )
+    )
+    assertTrue(
+      com.example.ui.components.isAlternatePortCandidate(
+        "https://79.76.50.223/live/ViP/GaraveliForum/39154.m3u8",
+        "http://79.76.50.223:8080/live/ViP/GaraveliForum/39154.m3u8"
+      )
+    )
+
+    val session = com.example.ui.components.LiveRedirectSession()
+    assertFalse(session.hasReceivedBytes())
+    assertFalse(session.httpOpenedSuccessfully.get())
+    session.httpOpenedSuccessfully.set(true)
+    session.lastContentType = "video/mp2t"
+    session.receivedMediaBytes.addAndGet(4096L)
+    assertTrue(session.httpOpenedSuccessfully.get())
+    assertTrue(session.hasReceivedBytes())
+    assertEquals("video/mp2t", session.lastContentType)
+    session.resetForManifest(null)
+    assertFalse(session.httpOpenedSuccessfully.get())
+    assertFalse(session.hasReceivedBytes())
+    assertEquals(null, session.lastContentType)
+  }
 }
+
 
 

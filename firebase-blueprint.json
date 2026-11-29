@@ -80,6 +80,56 @@
         "uid",
         "productId"
       ]
+    },
+    "WatchPartyRoom": {
+      "title": "WatchPartyRoom",
+      "description": "Server-managed Watch Party room document containing safe content matching metadata only (never streamUrl or credentials). Readable only by verified room participants; written exclusively by Cloud Functions.",
+      "type": "object",
+      "properties": {
+        "roomCode": { "type": "string" },
+        "hostId": { "type": "string" },
+        "hostDisplayName": { "type": "string" },
+        "status": { "type": "string", "enum": ["ACTIVE", "CLOSED"] },
+        "contentId": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["LIVE_TV", "VOD"] },
+        "contentTitle": { "type": "string" },
+        "normalizedTitle": { "type": "string" },
+        "tvgId": { "type": "string" },
+        "categoryHint": { "type": "string" },
+        "maxParticipants": { "type": "integer" },
+        "participantCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "closedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomCode", "hostId", "status", "contentId", "contentType", "maxParticipants", "participantCount"]
+    },
+    "WatchPartyParticipant": {
+      "title": "WatchPartyParticipant",
+      "description": "Active member record for a Watch Party room. Server-managed via Cloud Functions; mirrored to RTDB members/{uid}.",
+      "type": "object",
+      "properties": {
+        "displayName": { "type": "string" },
+        "role": { "type": "string", "enum": ["HOST", "MEMBER"] },
+        "isConnected": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["displayName", "role"]
+    },
+    "WatchPartyChatMessage": {
+      "title": "WatchPartyChatMessage",
+      "description": "Room chat message written strictly by Cloud Functions after membership and rate-limit verification.",
+      "type": "object",
+      "properties": {
+        "roomId": { "type": "string" },
+        "senderUid": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderRole": { "type": "string", "enum": ["HOST", "MEMBER"] },
+        "text": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["roomId", "senderUid", "senderName", "text"]
     }
   },
   "firestore": {
@@ -94,6 +144,32 @@
         "$ref": "#/entities/PlayPurchaseTokenMapping"
       },
       "description": "Server-only lookup index for Google Play RTDN purchase tokens. All client reads and writes are denied."
+    },
+    "/watch_party_rooms/{roomId}": {
+      "schema": {
+        "$ref": "#/entities/WatchPartyRoom"
+      },
+      "description": "Private Watch Party room metadata. Readable only by verified participants; all client writes and room listing are denied."
+    },
+    "/watch_party_rooms/{roomId}/participants/{participantId}": {
+      "schema": {
+        "$ref": "#/entities/WatchPartyParticipant"
+      },
+      "description": "Verified room participants (max 10). Readable by room members; written exclusively by Cloud Functions."
+    },
+    "/watch_party_rooms/{roomId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/WatchPartyChatMessage"
+      },
+      "description": "Live Watch Party chat messages. Readable by room members; written exclusively by Cloud Functions."
+    },
+    "/watch_party_room_codes/{roomCode}": {
+      "schema": { "type": "object" },
+      "description": "Server-only 6-char room code uniqueness and lookup index. All client reads and writes are denied."
+    },
+    "/watch_party_rate_limits/{limitKey}": {
+      "schema": { "type": "object" },
+      "description": "Server-only rate limiting and failed room code lockout buckets. All client reads and writes are denied."
     }
   }
 }

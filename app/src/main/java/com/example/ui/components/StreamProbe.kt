@@ -3,14 +3,19 @@ package com.example.ui.components
 import android.content.Context
 import android.net.Uri
 import com.example.data.network.CloudflareDns
+import com.example.data.network.StreamDiagnostics
+import com.example.data.network.StreamFailureDiagnosis
 import com.example.data.parser.M3uParser
 import com.example.data.parser.StreamFormatKind
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
@@ -23,7 +28,8 @@ internal data class ResolvedStreamCandidate(
 
 internal data class ProbeResolutionResult(
     val resolved: ResolvedStreamCandidate? = null,
-    val confirmedHttpStatus: Int? = null
+    val confirmedHttpStatus: Int? = null,
+    val sslDiagnosis: StreamFailureDiagnosis? = null
 )
 
 object StreamProbe {
@@ -49,13 +55,16 @@ object StreamProbe {
     private val HLS_URI_ATTR_REGEX =
         Regex("""URI="([^"]+)"""")
 
+    private const val PROBE_TOTAL_BUDGET_MS = 10_000L
+
     private val probeClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(CloudflareDns)
             .cookieJar(CloudflareDns.sharedCookieJar)
             .connectionPool(CloudflareDns.sharedConnectionPool)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3_500, TimeUnit.MILLISECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .retryOnConnectionFailure(false)
@@ -222,34 +231,39 @@ object StreamProbe {
         val endpoints = M3uParser.buildPlaybackEndpoints(rawStreamUrl)
         if (endpoints.isEmpty()) return@withContext ProbeResolutionResult()
 
-        // Connect to 1dot1dot1dot1.cloudflare-dns.com first before probing M3U endpoints
-        CloudflareDns.ensureConnectedForUrl(reqInfo.cleanUrl)
-
-        // Probe distinct candidate URLs, prioritizing non-synthetic URLs first across schemes and ports
-        val orderedProbeUrls = (
-            endpoints.filter { !it.isSyntheticFallback }.map { it.url to false } +
-                endpoints.filter { it.isSyntheticFallback }.map { it.url to true }
-            ).distinctBy { it.first }.take(12)
-
-        val userAgentProfiles = buildList {
-            reqInfo.customUserAgent?.takeIf { it.isNotBlank() }?.let { add(it to false) }
-            add(UA_SMARTERS to false)
-            add("TiviMate/4.7.0 (Linux; Android 13)" to false)
-            add(UA_CHROME_ANDROID to true) // Includes Referer + Origin
-            add(UA_VLC to false)
-            add(UA_DALVIK to false)
-        }.distinctBy { it.first }
-
+        val probeStartMs = System.currentTimeMillis()
         var bestPrimaryStatus: Int? = null
-        val deadOrigins = HashSet<String>()
 
-        for ((probeUrl, isSynthetic) in orderedProbeUrls) {
-            val origin = extractOrigin(probeUrl)
-            if (origin != null && origin in deadOrigins) continue
-            var sawOriginFailure = false
+        val result = withTimeoutOrNull(PROBE_TOTAL_BUDGET_MS) {
+            // Connect to 1dot1dot1dot1.cloudflare-dns.com first before probing M3U endpoints
+            CloudflareDns.ensureConnectedForUrl(reqInfo.cleanUrl)
 
-            for ((ua, addBrowserReferer) in userAgentProfiles) {
-                if (sawOriginFailure) break
+            // Probe distinct candidate URLs, prioritizing non-synthetic URLs first (strictly bounded)
+            val orderedProbeUrls = (
+                endpoints.filter { !it.isSyntheticFallback }.map { it.url to false } +
+                    endpoints.filter { it.isSyntheticFallback }.map { it.url to true }
+                ).distinctBy { it.first }.take(5)
+
+            val userAgentProfiles = buildList {
+                reqInfo.customUserAgent?.takeIf { it.isNotBlank() }?.let { add(it to false) }
+                add(UA_SMARTERS to false)
+                add(UA_CHROME_ANDROID to true) // Includes Referer + Origin
+                add(UA_VLC to false)
+            }.distinctBy { it.first }.take(3)
+
+            val deadOrigins = HashSet<String>()
+            val liveOrigins = HashSet<String>()
+
+            for ((probeUrl, isSynthetic) in orderedProbeUrls) {
+                coroutineContext.ensureActive()
+                if (System.currentTimeMillis() - probeStartMs >= PROBE_TOTAL_BUDGET_MS) break
+                val origin = extractOrigin(probeUrl)
+                if (origin != null && origin in deadOrigins) continue
+                var sawOriginFailure = false
+
+                for ((ua, addBrowserReferer) in userAgentProfiles) {
+                    coroutineContext.ensureActive()
+                    if (sawOriginFailure || System.currentTimeMillis() - probeStartMs >= PROBE_TOTAL_BUDGET_MS) break
 
                 val headers = LinkedHashMap<String, String>()
                 headers["Accept"] = "*/*"
@@ -269,6 +283,9 @@ object StreamProbe {
                 try {
                     probeClient.newCall(requestBuilder.build()).execute().use { resp ->
                         val code = resp.code
+                        if (origin != null) {
+                            liveOrigins.add(origin)
+                        }
                         if (!isSynthetic) {
                             if (bestPrimaryStatus == null || (bestPrimaryStatus == 404 && code != 404)) {
                                 bestPrimaryStatus = code
@@ -276,10 +293,24 @@ object StreamProbe {
                         }
 
                         if (!resp.isSuccessful) {
+                            StreamDiagnostics.logHttpFailure(
+                                stage = "probe_http_status",
+                                rawUrl = probeUrl,
+                                responseCode = code,
+                                userAgent = ua
+                            )
                             return@use
                         }
 
                         val finalUrl = resp.request.url.toString()
+                        val contentType = resp.header("Content-Type")
+                        StreamDiagnostics.logHttpOpenSuccess(
+                            requestedUrl = probeUrl,
+                            finalUrl = finalUrl,
+                            responseCode = code,
+                            contentType = contentType,
+                            userAgent = ua
+                        )
                         val finalOrigin = extractOrigin(finalUrl) ?: origin
                         val resolvedHeaders = LinkedHashMap(headers)
                         if (finalOrigin != null && "Referer" !in resolvedHeaders && addBrowserReferer) {
@@ -304,7 +335,7 @@ object StreamProbe {
                         // 1. Check binary container signatures first
                         val binaryFormat = detectBinaryFormat(buffer, totalRead)
                         if (binaryFormat != null) {
-                            return@withContext ProbeResolutionResult(
+                            return@withTimeoutOrNull ProbeResolutionResult(
                                 resolved = ResolvedStreamCandidate(
                                     url = finalUrl,
                                     formatKind = binaryFormat,
@@ -329,7 +360,7 @@ object StreamProbe {
                                 val rewritten = rewriteHlsManifestToAbsolute(textSample, finalUrl)
                                 val cacheFile = File(context.cacheDir, "soyken_resolved_stream.m3u8")
                                 cacheFile.writeText(rewritten, Charsets.UTF_8)
-                                return@withContext ProbeResolutionResult(
+                                return@withTimeoutOrNull ProbeResolutionResult(
                                     resolved = ResolvedStreamCandidate(
                                         url = Uri.fromFile(cacheFile).toString(),
                                         formatKind = StreamFormatKind.HLS,
@@ -340,7 +371,7 @@ object StreamProbe {
                                 )
                             }
 
-                            return@withContext ProbeResolutionResult(
+                            return@withTimeoutOrNull ProbeResolutionResult(
                                 resolved = ResolvedStreamCandidate(
                                     url = finalUrl,
                                     formatKind = StreamFormatKind.HLS,
@@ -356,7 +387,7 @@ object StreamProbe {
                                 trimmedSample.startsWith("<MPD", ignoreCase = true)) &&
                             trimmedSample.contains("<MPD", ignoreCase = true)
                         ) {
-                            return@withContext ProbeResolutionResult(
+                            return@withTimeoutOrNull ProbeResolutionResult(
                                 resolved = ResolvedStreamCandidate(
                                     url = finalUrl,
                                     formatKind = StreamFormatKind.DASH,
@@ -374,7 +405,7 @@ object StreamProbe {
                                 embedHeaders["Referer"] = "$finalOrigin/"
                                 embedHeaders["Origin"] = finalOrigin
                             }
-                            return@withContext ProbeResolutionResult(
+                            return@withTimeoutOrNull ProbeResolutionResult(
                                 resolved = ResolvedStreamCandidate(
                                     url = embeddedUrl,
                                     formatKind = embeddedKind,
@@ -409,7 +440,7 @@ object StreamProbe {
                                                 embHeaders["Referer"] = "$iframeOrigin/"
                                                 embHeaders["Origin"] = iframeOrigin
                                             }
-                                            return@withContext ProbeResolutionResult(
+                                            return@withTimeoutOrNull ProbeResolutionResult(
                                                 resolved = ResolvedStreamCandidate(
                                                     url = embUrl,
                                                     formatKind = embKind,
@@ -423,14 +454,39 @@ object StreamProbe {
                                 }
                             }
                         }
+                        // 6. Fall back to HTTP Content-Type header if server served an unambiguous media MIME
+                        val headerFormat = StreamDiagnostics.detectFormatFromUrlAndContentType(finalUrl, contentType)
+                        if (!contentType.isNullOrBlank() && headerFormat != StreamFormatKind.AUTO) {
+                            return@withTimeoutOrNull ProbeResolutionResult(
+                                resolved = ResolvedStreamCandidate(
+                                    url = finalUrl,
+                                    formatKind = headerFormat,
+                                    userAgent = ua,
+                                    customHeaders = resolvedHeaders
+                                ),
+                                confirmedHttpStatus = 200
+                            )
+                        }
                     }
                 } catch (e: Exception) {
-                    val cls = e.javaClass.name
-                    if (cls.contains("SSL", ignoreCase = true) ||
-                        cls.contains("Cert", ignoreCase = true) ||
-                        e is java.net.ConnectException ||
-                        e is java.net.UnknownHostException
-                    ) {
+                    StreamDiagnostics.logHttpFailure(
+                        stage = "probe_io",
+                        rawUrl = probeUrl,
+                        throwable = e,
+                        userAgent = ua
+                    )
+                    val diagnosis = StreamDiagnostics.classifyThrowable(e)
+                    if (diagnosis.isSslError) {
+                        return@withTimeoutOrNull ProbeResolutionResult(
+                            resolved = null,
+                            confirmedHttpStatus = bestPrimaryStatus,
+                            sslDiagnosis = diagnosis
+                        )
+                    }
+                    val isOriginUnreachable = diagnosis.isConnectRefused ||
+                        diagnosis.isDnsError ||
+                        (e is SocketTimeoutException && (origin == null || origin !in liveOrigins))
+                    if (isOriginUnreachable) {
                         sawOriginFailure = true
                         if (origin != null) {
                             deadOrigins.add(origin)
@@ -440,7 +496,13 @@ object StreamProbe {
             }
         }
 
-        ProbeResolutionResult(
+            ProbeResolutionResult(
+                resolved = null,
+                confirmedHttpStatus = bestPrimaryStatus
+            )
+        }
+
+        result ?: ProbeResolutionResult(
             resolved = null,
             confirmedHttpStatus = bestPrimaryStatus
         )

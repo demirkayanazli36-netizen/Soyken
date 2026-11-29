@@ -1,0 +1,234 @@
+const {
+  initializeTestEnvironment,
+  assertSucceeds,
+  assertFails,
+} = require('@firebase/rules-unit-testing');
+const { readFileSync } = require('node:fs');
+const { test, before, after, beforeEach } = require('node:test');
+
+const PROJECT_ID = 'gen-lang-client-0649889808';
+const DATABASE_NAME = 'gen-lang-client-0649889808-default-rtdb';
+
+let testEnv;
+
+before(async () => {
+  testEnv = await initializeTestEnvironment({
+    projectId: PROJECT_ID,
+    database: {
+      rules: readFileSync('database.rules.json', 'utf8'),
+      host: '127.0.0.1',
+      port: 9000,
+    },
+  });
+});
+
+beforeEach(async () => {
+  await testEnv.clearDatabase();
+});
+
+after(async () => {
+  await testEnv.cleanup();
+});
+
+function rtdbFor(context) {
+  return context.database(`http://127.0.0.1:9000?ns=${DATABASE_NAME}`);
+}
+
+async function seedRoomRtdb(roomId = 'room_rtdb_1') {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminRtdb = rtdbFor(ctx);
+    await adminRtdb.ref(`watch_party_rtdb/rooms/${roomId}`).set({
+      members: {
+        alice: true,
+        bob: true,
+      },
+      playbackState: {
+        roomId,
+        contentId: 'wp_vod_1',
+        contentType: 'VOD',
+        playbackPosition: 12000,
+        isPlaying: true,
+        playbackSpeed: 1.0,
+        serverTimestamp: 1700000000000,
+        liveOffset: 0,
+        commandSequence: 1,
+        hostId: 'alice',
+        action: 'PLAY',
+      },
+      synchronizationEvents: {
+        evt1: {
+          roomId,
+          action: 'PLAY',
+          commandSequence: 1,
+          actorUid: 'alice',
+          targetPositionMs: 12000,
+          serverTimestamp: 1700000000000,
+        },
+      },
+    });
+  });
+}
+
+test('unauthenticated and anonymous users cannot read or write any RTDB Watch Party path', async () => {
+  await seedRoomRtdb('room_unauth');
+
+  const unauthRtdb = rtdbFor(testEnv.unauthenticatedContext());
+  const anonRtdb = rtdbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: 'anonymous' },
+    }),
+  );
+
+  for (const db of [unauthRtdb, anonRtdb]) {
+    await assertFails(db.ref('watch_party_rtdb/rooms/room_unauth/playbackState').get());
+    await assertFails(db.ref('watch_party_rtdb/rooms/room_unauth/synchronizationEvents').get());
+    await assertFails(db.ref('watch_party_rtdb/rooms/room_unauth/presence').get());
+    await assertFails(
+      db.ref('watch_party_rtdb/rooms/room_unauth/presence/alice').set({
+        online: true,
+        connectedAt: Date.now(),
+        lastSeenAt: Date.now(),
+        connectionState: 'ONLINE',
+      }),
+    );
+  }
+});
+
+test('non-member authenticated user cannot read playbackState or write presence/members', async () => {
+  await seedRoomRtdb('room_nonmember');
+
+  const charlieRtdb = rtdbFor(
+    testEnv.authenticatedContext('charlie', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  await assertFails(charlieRtdb.ref('watch_party_rtdb/rooms/room_nonmember/playbackState').get());
+  await assertFails(
+    charlieRtdb.ref('watch_party_rtdb/rooms/room_nonmember/synchronizationEvents').get(),
+  );
+  await assertFails(charlieRtdb.ref('watch_party_rtdb/rooms/room_nonmember/presence').get());
+  await assertFails(charlieRtdb.ref('watch_party_rtdb/rooms/room_nonmember/members/charlie').set(true));
+  await assertFails(
+    charlieRtdb.ref('watch_party_rtdb/rooms/room_nonmember/presence/charlie').set({
+      online: true,
+      connectedAt: Date.now(),
+      lastSeenAt: Date.now(),
+      connectionState: 'ONLINE',
+    }),
+  );
+});
+
+test('verified room members can read playbackState and synchronizationEvents, but CANNOT write them (server-only)', async () => {
+  await seedRoomRtdb('room_server_only');
+
+  const aliceRtdb = rtdbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+  const bobRtdb = rtdbFor(
+    testEnv.authenticatedContext('bob', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  // Members can read playbackState, synchronizationEvents, presence, members
+  await assertSucceeds(aliceRtdb.ref('watch_party_rtdb/rooms/room_server_only/playbackState').get());
+  await assertSucceeds(bobRtdb.ref('watch_party_rtdb/rooms/room_server_only/playbackState').get());
+  await assertSucceeds(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_server_only/synchronizationEvents').get(),
+  );
+
+  // Even the host (alice) CANNOT write directly to playbackState, synchronizationEvents, or members
+  await assertFails(
+    aliceRtdb.ref('watch_party_rtdb/rooms/room_server_only/playbackState').update({
+      isPlaying: false,
+      commandSequence: 99,
+    }),
+  );
+  await assertFails(
+    aliceRtdb.ref('watch_party_rtdb/rooms/room_server_only/synchronizationEvents/evt2').set({
+      action: 'PAUSE',
+      commandSequence: 2,
+    }),
+  );
+  await assertFails(
+    aliceRtdb.ref('watch_party_rtdb/rooms/room_server_only/members/charlie').set(true),
+  );
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_server_only/playbackState/isPlaying').set(false),
+  );
+});
+
+test('verified member can manage ONLY their own valid presence and connectionStatus nodes', async () => {
+  await seedRoomRtdb('room_presence');
+
+  const bobRtdb = rtdbFor(
+    testEnv.authenticatedContext('bob', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  const now = Date.now();
+
+  // Valid self presence write succeeds
+  await assertSucceeds(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/presence/bob').set({
+      online: true,
+      connectedAt: now,
+      lastSeenAt: now,
+      connectionState: 'ONLINE',
+    }),
+  );
+
+  // Valid self disconnect update succeeds
+  await assertSucceeds(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/presence/bob').update({
+      online: false,
+      lastSeenAt: now + 5000,
+      connectionState: 'OFFLINE',
+    }),
+  );
+
+  // Valid self connectionStatus write succeeds
+  await assertSucceeds(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/connectionStatus/bob').set({
+      state: 'ONLINE',
+      updatedAt: now,
+    }),
+  );
+
+  // Cannot write another member's presence or connectionStatus
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/presence/alice').set({
+      online: false,
+      connectedAt: now,
+      lastSeenAt: now,
+      connectionState: 'OFFLINE',
+    }),
+  );
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/connectionStatus/alice').set({
+      state: 'OFFLINE',
+      updatedAt: now,
+    }),
+  );
+
+  // Schema validation rejects unknown extra fields or invalid connectionState values
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/presence/bob').set({
+      online: true,
+      lastSeenAt: now,
+      connectionState: 'ONLINE',
+      injectedField: 'evil',
+    }),
+  );
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/presence/bob').set({
+      online: true,
+      lastSeenAt: now,
+      connectionState: 'HACKED',
+    }),
+  );
+});

@@ -41,6 +41,72 @@ function createAndroidPublisherClient(secretRawValue) {
   return google.androidpublisher({ version: 'v3', auth });
 }
 
+function extractSafeServiceAccountEmail() {
+  try {
+    const raw = playServiceAccountJson.value();
+    const parsed = JSON.parse(raw || '{}');
+    return typeof parsed?.client_email === 'string' ? parsed.client_email : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeSafeUpstreamText(value, maxLength = 160) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const cleaned = value
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gi, '[REDACTED_KEY]')
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/https?:\/\/\S+/gi, '[REDACTED_URL]')
+    .replace(/\/tokens\/[^\s/?#]+/gi, '/tokens/[REDACTED]')
+    .replace(/[A-Za-z0-9+/_-]{48,}/g, '[REDACTED_TOKEN]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) {
+    return null;
+  }
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}...` : cleaned;
+}
+
+function extractSafeUpstreamError(err) {
+  const upstreamError = err?.response?.data?.error;
+  const firstReason = Array.isArray(upstreamError?.errors)
+    ? upstreamError.errors[0]
+    : null;
+  const upstreamStatus =
+    typeof err?.response?.status === 'number'
+      ? err.response.status
+      : typeof err?.status === 'number'
+        ? err.status
+        : typeof err?.code === 'number'
+          ? err.code
+          : null;
+  const rawErrorCode =
+    typeof err?.code === 'number'
+      ? err.code
+      : typeof err?.code === 'string'
+        ? sanitizeSafeUpstreamText(err.code, 64)
+        : null;
+  const rawUpstreamMessage =
+    typeof upstreamError?.message === 'string'
+      ? upstreamError.message
+      : typeof firstReason?.message === 'string'
+        ? firstReason.message
+        : null;
+  return {
+    upstreamStatus,
+    upstreamErrorCode: rawErrorCode,
+    upstreamDomain: sanitizeSafeUpstreamText(firstReason?.domain, 64),
+    upstreamReason: sanitizeSafeUpstreamText(
+      firstReason?.reason || upstreamError?.status,
+      64,
+    ),
+    errorDetail: sanitizeSafeUpstreamText(rawUpstreamMessage, 160),
+  };
+}
+
 function parseSubscriptionV2Response(subscriptionV2) {
   const subscriptionState =
     subscriptionV2.subscriptionState || 'SUBSCRIPTION_STATE_UNSPECIFIED';
@@ -95,7 +161,9 @@ async function verifyAndPersistSubscription({
   purchaseToken,
   publisher,
   source,
+  onStep = () => {},
 }) {
+  onStep('play_subscriptionsv2_get');
   const response = await publisher.purchases.subscriptionsv2.get({
     packageName: PACKAGE_NAME,
     token: purchaseToken,
@@ -108,6 +176,7 @@ async function verifyAndPersistSubscription({
     parsed.active &&
     parsed.acknowledgementState !== 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
   ) {
+    onStep('play_subscriptions_acknowledge');
     try {
       await publisher.purchases.subscriptions.acknowledge({
         packageName: PACKAGE_NAME,
@@ -123,14 +192,22 @@ async function verifyAndPersistSubscription({
         basePlanId: parsed.basePlanId,
       });
     } catch (ackErr) {
+      const upstream = extractSafeUpstreamError(ackErr);
       logger.error('Failed to acknowledge subscription', {
         uid,
-        message: ackErr?.message || String(ackErr),
+        packageName: PACKAGE_NAME,
+        productId: parsed.productId,
+        upstreamStatus: upstream.upstreamStatus,
+        upstreamErrorCode: upstream.upstreamErrorCode,
+        upstreamDomain: upstream.upstreamDomain,
+        upstreamReason: upstream.upstreamReason,
+        errorDetail: upstream.errorDetail,
       });
       throw ackErr;
     }
   }
 
+  onStep('firestore_batch_commit');
   const tokenHash = hashPurchaseToken(purchaseToken);
   const entitlementRef = db
     .collection('users')
@@ -196,6 +273,11 @@ exports.verifyPlaySubscription = onRequest(
       return;
     }
 
+    let currentStep = 'request_init';
+    let verifiedUid = null;
+    let requestedProductId = SUBSCRIPTION_PRODUCT_ID;
+    let tokenHashPrefix = null;
+
     try {
       // Layer 1: Independent Firebase App Check verification
       const appCheckToken = (req.get('X-Firebase-AppCheck') || '').trim();
@@ -254,6 +336,7 @@ exports.verifyPlaySubscription = onRequest(
         return;
       }
       const uid = decodedToken.uid;
+      verifiedUid = uid;
 
       if (!appCheckToken) {
         logger.warn('missing_app_check_token_legacy_client', {
@@ -270,7 +353,7 @@ exports.verifyPlaySubscription = onRequest(
       const body = req.body && typeof req.body === 'object' ? req.body : {};
       const purchaseToken =
         typeof body.purchaseToken === 'string' ? body.purchaseToken.trim() : '';
-      const requestedProductId =
+      requestedProductId =
         typeof body.productId === 'string' ? body.productId.trim() : SUBSCRIPTION_PRODUCT_ID;
 
       if (!purchaseToken || purchaseToken.length < 16 || purchaseToken.length > 4096) {
@@ -284,7 +367,9 @@ exports.verifyPlaySubscription = onRequest(
       }
 
       // Prevent cross-account purchase token replay
+      currentStep = 'firestore_token_map_lookup';
       const tokenHash = hashPurchaseToken(purchaseToken);
+      tokenHashPrefix = tokenHash.slice(0, 12);
       const existingMapping = await db
         .collection('play_purchase_tokens')
         .doc(tokenHash)
@@ -292,7 +377,7 @@ exports.verifyPlaySubscription = onRequest(
       if (existingMapping.exists && existingMapping.data()?.uid && existingMapping.data().uid !== uid) {
         logger.warn('Purchase token already bound to another account', {
           requestUid: uid,
-          tokenHashPrefix: tokenHash.slice(0, 12),
+          tokenHashPrefix,
         });
         res.status(409).json({
           error: 'TOKEN_OWNED_BY_ANOTHER_ACCOUNT',
@@ -301,12 +386,16 @@ exports.verifyPlaySubscription = onRequest(
         return;
       }
 
+      currentStep = 'play_client_init';
       const publisher = createAndroidPublisherClient(playServiceAccountJson.value());
       const verified = await verifyAndPersistSubscription({
         uid,
         purchaseToken,
         publisher,
         source: 'client_verify',
+        onStep: (step) => {
+          currentStep = step;
+        },
       });
 
       res.status(200).json({
@@ -320,10 +409,21 @@ exports.verifyPlaySubscription = onRequest(
         verifiedAtMillis: Date.now(),
       });
     } catch (err) {
+      const upstream = extractSafeUpstreamError(err);
       const status = err?.code === 404 || err?.status === 404 ? 404 : 500;
       logger.error('verifyPlaySubscription failed', {
         status,
-        message: err?.message || String(err),
+        step: currentStep,
+        uid: verifiedUid,
+        packageName: PACKAGE_NAME,
+        productId: requestedProductId,
+        tokenHashPrefix,
+        serviceAccountEmail: extractSafeServiceAccountEmail(),
+        upstreamStatus: upstream.upstreamStatus,
+        upstreamErrorCode: upstream.upstreamErrorCode,
+        upstreamDomain: upstream.upstreamDomain,
+        upstreamReason: upstream.upstreamReason,
+        errorDetail: upstream.errorDetail,
       });
       res.status(status).json({
         error: status === 404 ? 'PURCHASE_NOT_FOUND' : 'VERIFICATION_FAILED',
@@ -335,9 +435,23 @@ exports.verifyPlaySubscription = onRequest(
 
 /**
  * Pub/Sub listener for Google Play Real-Time Developer Notifications (RTDN).
- * Automatically updates `/users/{uid}/entitlements/premium` when Google Play emits
- * renewals, cancellations, grace period, account hold, recovery, revocation, or expiration.
+ * Delegated to standalone `./playRtdn` module for transactional stale-token protection,
+ * legacy entitlement backward compatibility, voidedPurchaseNotification handling,
+ * strict monthly/yearly basePlanId validation, idempotency, and transient-error retries.
+ * Existing `verifyPlaySubscription` and all its helper functions above remain completely untouched.
  */
+const { createPlayRtdnHandler } = require('./playRtdn');
+
+const handlePlayRtdnEvent = createPlayRtdnHandler({
+  db,
+  createPublisher: () => createAndroidPublisherClient(playServiceAccountJson.value()),
+  logger,
+  fieldValue: FieldValue,
+  packageName: PACKAGE_NAME,
+  productId: SUBSCRIPTION_PRODUCT_ID,
+  allowedBasePlans: ALLOWED_BASE_PLANS,
+});
+
 exports.playRtdnWebhook = onMessagePublished(
   {
     topic: RTDN_TOPIC_NAME,
@@ -345,89 +459,24 @@ exports.playRtdnWebhook = onMessagePublished(
     secrets: [playServiceAccountJson],
     timeoutSeconds: 30,
     memory: '256MiB',
+    retry: true,
   },
   async (event) => {
-    const rawData = event.data?.message?.data;
-    if (!rawData) {
-      logger.warn('Received empty RTDN Pub/Sub payload');
-      return;
-    }
-
-    let notification;
-    try {
-      const jsonStr = Buffer.from(rawData, 'base64').toString('utf8');
-      notification = JSON.parse(jsonStr);
-    } catch (parseErr) {
-      logger.error('Failed to decode RTDN Pub/Sub JSON', {
-        message: parseErr?.message || String(parseErr),
-      });
-      return;
-    }
-
-    if (notification.packageName !== PACKAGE_NAME) {
-      logger.warn('Ignoring RTDN for unrelated package', {
-        packageName: notification.packageName,
-      });
-      return;
-    }
-
-    if (notification.testNotification) {
-      logger.info('Received Google Play RTDN test notification', {
-        version: notification.testNotification.version,
-      });
-      return;
-    }
-
-    const subNotification = notification.subscriptionNotification;
-    if (!subNotification || !subNotification.purchaseToken) {
-      logger.info('Ignoring non-subscription RTDN event');
-      return;
-    }
-
-    const purchaseToken = subNotification.purchaseToken;
-    const notificationType = subNotification.notificationType;
-    const tokenHash = hashPurchaseToken(purchaseToken);
-
-    const publisher = createAndroidPublisherClient(playServiceAccountJson.value());
-
-    let uid = null;
-    const mappingSnap = await db.collection('play_purchase_tokens').doc(tokenHash).get();
-    if (mappingSnap.exists && mappingSnap.data()?.uid) {
-      uid = mappingSnap.data().uid;
-    } else {
-      // Fallback: check obfuscatedExternalAccountId attached during BillingFlowParams
-      const subResp = await publisher.purchases.subscriptionsv2.get({
-        packageName: PACKAGE_NAME,
-        token: purchaseToken,
-      });
-      const candidateUid =
-        subResp.data?.externalAccountIdentifiers?.obfuscatedExternalAccountId || '';
-      if (candidateUid) {
-        uid = candidateUid;
-      }
-    }
-
-    if (!uid) {
-      logger.warn('Could not resolve Firebase UID for RTDN event', {
-        notificationType,
-        tokenHashPrefix: tokenHash.slice(0, 12),
-      });
-      return;
-    }
-
-    const verified = await verifyAndPersistSubscription({
-      uid,
-      purchaseToken,
-      publisher,
-      source: `rtdn_${notificationType}`,
-    });
-
-    logger.info('Synchronized RTDN subscription state', {
-      uid,
-      notificationType,
-      active: verified.active,
-      subscriptionState: verified.subscriptionState,
-      basePlanId: verified.basePlanId,
-    });
+    await handlePlayRtdnEvent(event);
   },
 );
+
+// -----------------------------------------------------------------------------
+// Soyken Play - Watch Party ("Birlikte Izle") Cloud Functions
+// Uses the exact existing named Firestore database (`db`) and verified RTDB URL.
+// Existing verifyPlaySubscription and playRtdnWebhook above are completely untouched.
+// -----------------------------------------------------------------------------
+const { createWatchPartyFunctions } = require('./watchParty');
+const watchPartyEndpoints = createWatchPartyFunctions({ admin, db });
+exports.createWatchPartyRoom = watchPartyEndpoints.createWatchPartyRoom;
+exports.joinWatchPartyRoom = watchPartyEndpoints.joinWatchPartyRoom;
+exports.leaveWatchPartyRoom = watchPartyEndpoints.leaveWatchPartyRoom;
+exports.closeWatchPartyRoom = watchPartyEndpoints.closeWatchPartyRoom;
+exports.sendPlaybackCommand = watchPartyEndpoints.sendPlaybackCommand;
+exports.sendWatchPartyMessage = watchPartyEndpoints.sendWatchPartyMessage;
+

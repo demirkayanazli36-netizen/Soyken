@@ -64,7 +64,10 @@ object CloudflareDns : Dns {
     private const val MIN_TTL_SECONDS = 120L
     private const val MAX_TTL_SECONDS = 1_800L
     private const val STALE_SERVE_WINDOW_MS = 6 * 60 * 60 * 1_000L
+    private const val SYSTEM_DNS_FALLBACK_TTL_MS = 15_000L
     private const val SESSION_HEARTBEAT_MS = 10 * 60 * 1_000L
+    private const val ENCRYPTED_DNS_COOLDOWN_MS = 15_000L
+    private const val DOH_RACE_DEADLINE_MS = 3_500L
 
     private val DNS_MESSAGE_MEDIA_TYPE by lazy { "application/dns-message".toMediaType() }
 
@@ -84,6 +87,8 @@ object CloudflareDns : Dns {
     private val inFlightRefreshHosts: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val hostLookupLocks = ConcurrentHashMap<String, Any>()
     private val lastVerifiedDnsHandshakeMs = AtomicLong(0L)
+    private val encryptedDnsCooldownUntilMs = AtomicLong(0L)
+    private val consecutiveEncryptedDnsFailures = java.util.concurrent.atomic.AtomicInteger(0)
     private val warmUpScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 
     val sharedConnectionPool: ConnectionPool by lazy { ConnectionPool(32, 5, TimeUnit.MINUTES) }
@@ -199,7 +204,6 @@ object CloudflareDns : Dns {
             runCatching { socket.tcpNoDelay = true }
             runCatching { socket.keepAlive = true }
             runCatching { socket.receiveBufferSize = STREAM_SO_RCVBUF_BYTES }
-            runCatching { socket.trafficClass = STREAM_IP_TOS_LOWDELAY_THROUGHPUT }
             return socket
         }
 
@@ -233,15 +237,24 @@ object CloudflareDns : Dns {
         }
     }
 
+    private val dohDispatcher: Dispatcher by lazy {
+        Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 32
+        }
+    }
+
     private val dohHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .dns(bootstrapDns)
+            .dispatcher(dohDispatcher)
             .socketFactory(highThroughputSocketFactory)
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
-            .connectTimeout(1_600, TimeUnit.MILLISECONDS)
-            .readTimeout(1_800, TimeUnit.MILLISECONDS)
-            .writeTimeout(1_800, TimeUnit.MILLISECONDS)
+            .connectTimeout(2_500, TimeUnit.MILLISECONDS)
+            .readTimeout(2_500, TimeUnit.MILLISECONDS)
+            .writeTimeout(2_000, TimeUnit.MILLISECONDS)
+            .callTimeout(DOH_RACE_DEADLINE_MS, TimeUnit.MILLISECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -298,6 +311,22 @@ object CloudflareDns : Dns {
         val asciiHost = runCatching { IDN.toASCII(cleanHost) }.getOrDefault(cleanHost).lowercase()
         val entry = dnsCache[asciiHost] ?: return false
         return entry.addresses.isNotEmpty() && entry.staleUntilMs > System.currentTimeMillis()
+    }
+
+    /**
+     * Clears any cached DNS entry for a stream URL or hostname and resets the encrypted DNS
+     * cooldown so manual retries immediately perform a fresh DoH/DoT resolution.
+     */
+    fun invalidateHost(rawUrlOrHost: String?) {
+        encryptedDnsCooldownUntilMs.set(0L)
+        consecutiveEncryptedDnsFailures.set(0)
+        if (rawUrlOrHost.isNullOrBlank()) return
+        val trimmed = rawUrlOrHost.trim().substringBefore('|')
+        val host = extractHostFromUrl(trimmed) ?: trimmed
+        val cleanHost = host.trim().trimEnd('.')
+        if (cleanHost.isEmpty() || isIpLiteral(cleanHost)) return
+        val asciiHost = runCatching { IDN.toASCII(cleanHost) }.getOrDefault(cleanHost).lowercase()
+        dnsCache.remove(asciiHost)
     }
 
     /**
@@ -419,10 +448,12 @@ object CloudflareDns : Dns {
             val systemAddresses = Dns.SYSTEM.lookup(cleanHost)
             if (systemAddresses.isNotEmpty()) {
                 val fallbackNow = System.currentTimeMillis()
+                // Keep system DNS fallback strictly short-lived (15s, no 6-hour stale window)
+                // so ISP-sinkholed/blocked IPs are replaced as soon as encrypted DNS succeeds.
                 dnsCache[asciiHost] = CachedDnsEntry(
                     addresses = systemAddresses,
-                    expiresAtMs = fallbackNow + MIN_TTL_SECONDS * 1_000L,
-                    staleUntilMs = fallbackNow + STALE_SERVE_WINDOW_MS
+                    expiresAtMs = fallbackNow + SYSTEM_DNS_FALLBACK_TTL_MS,
+                    staleUntilMs = fallbackNow + SYSTEM_DNS_FALLBACK_TTL_MS
                 )
             }
             return systemAddresses
@@ -443,9 +474,12 @@ object CloudflareDns : Dns {
         })
 
         var fallbackEmptyNoError: WireParseResult? = null
+        val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DOH_RACE_DEADLINE_MS)
         try {
             repeat(2) {
-                val done = completion.poll(1_900, TimeUnit.MILLISECONDS) ?: return@repeat
+                val remainingNs = deadlineNs - System.nanoTime()
+                if (remainingNs <= 0L) return@repeat
+                val done = completion.poll(remainingNs, TimeUnit.NANOSECONDS) ?: return@repeat
                 val res = runCatching { done.get() }.getOrNull()
                 if (res != null) {
                     if (res.addresses.isNotEmpty() || res.rcode == 3) {
@@ -464,9 +498,17 @@ object CloudflareDns : Dns {
     }
 
     private fun queryCloudflareWithTtl(asciiHost: String): WireParseResult? {
+        val now = System.currentTimeMillis()
+        if (now < encryptedDnsCooldownUntilMs.get()) {
+            // Encrypted DNS endpoints recently failed on this network; skip directly to system DNS
+            return null
+        }
+
         // Layer 1: Parallel Happy-Eyeballs race between Cloudflare DoH (1.1.1.1) and Google DoH (8.8.8.8)
         val dohIpv4 = runCatching { raceDohWireformat(asciiHost, TYPE_A) }.getOrNull()
         if (dohIpv4 != null) {
+            encryptedDnsCooldownUntilMs.set(0L)
+            consecutiveEncryptedDnsFailures.set(0)
             if (dohIpv4.addresses.isNotEmpty()) {
                 return dohIpv4
             }
@@ -484,18 +526,19 @@ object CloudflareDns : Dns {
             }
         }
 
-        // Layer 2: Cloudflare DoH JSON API over HTTPS to 1dot1dot1dot1.cloudflare-dns.com
-        val dohJson = runCatching { queryDohJson(asciiHost, TYPE_A) }.getOrNull()
-        if (dohJson != null && dohJson.addresses.isNotEmpty()) {
-            return dohJson
-        }
-
-        // Layer 3: RFC 7858 DNS-over-TLS (DoT) on port 853 to 1dot1dot1dot1.cloudflare-dns.com
+        // Layer 2: Fast RFC 7858 DNS-over-TLS (DoT) on port 853 to 1.1.1.1 / 1.0.0.1
         val dotIpv4 = runCatching { queryDotTls853(asciiHost, TYPE_A) }.getOrNull()
         if (dotIpv4 != null && dotIpv4.addresses.isNotEmpty()) {
+            encryptedDnsCooldownUntilMs.set(0L)
+            consecutiveEncryptedDnsFailures.set(0)
             return dotIpv4
         }
 
+        // Enter brief 15s cooldown only after 2 consecutive encrypted DNS failures so a single
+        // transient 4.5G mobile hiccup never disables DoH/DoT.
+        if (consecutiveEncryptedDnsFailures.incrementAndGet() >= 2) {
+            encryptedDnsCooldownUntilMs.set(System.currentTimeMillis() + ENCRYPTED_DNS_COOLDOWN_MS)
+        }
         return null
     }
 
@@ -548,8 +591,8 @@ object CloudflareDns : Dns {
         for (bootstrapAddr in bootstrapAddresses.take(2)) {
             try {
                 Socket().use { rawSocket ->
-                    rawSocket.connect(InetSocketAddress(bootstrapAddr, CLOUDFLARE_DOT_PORT), 3_000)
-                    rawSocket.soTimeout = 3_500
+                    rawSocket.connect(InetSocketAddress(bootstrapAddr, CLOUDFLARE_DOT_PORT), 1_500)
+                    rawSocket.soTimeout = 1_800
                     val sslSocket = sslFactory.createSocket(
                         rawSocket,
                         CLOUDFLARE_DNS_HOST,

@@ -11,7 +11,6 @@ import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.BuildConfig
 import com.example.R
-import com.example.data.network.CloudflareDns
 import com.example.service.FirebaseAppCheckConfig
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
@@ -35,9 +34,16 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 /**
  * Zero-trust subscription entitlement & Google Sign-In repository.
@@ -52,10 +58,12 @@ class SubscriptionRepository(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val httpClient by lazy {
-        CloudflareDns.createHttpClient(
-            connectTimeoutMs = 10_000L,
-            readTimeoutMs = 25_000L
-        )
+        OkHttpClient.Builder()
+            .connectTimeout(15L, TimeUnit.SECONDS)
+            .readTimeout(30L, TimeUnit.SECONDS)
+            .writeTimeout(15L, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
     }
 
     private val firebaseAvailable: Boolean
@@ -373,10 +381,13 @@ class SubscriptionRepository(context: Context) {
                             if (response.code == 409) {
                                 clearPendingVerificationToken()
                             }
+                            val fallbackMsg = if (response.code == 404 && serverMsg == null) {
+                                "Abonelik doğrulama servisine şu an ulaşılamıyor (404). Lütfen daha sonra tekrar deneyin."
+                            } else {
+                                "Satın alma sunucu tarafından doğrulanamadı (${response.code})."
+                            }
                             return@withContext Result.failure(
-                                IllegalStateException(
-                                    serverMsg ?: "Satın alma sunucu tarafından doğrulanamadı (${response.code})."
-                                )
+                                IllegalStateException(serverMsg ?: fallbackMsg)
                             )
                         } else {
                             lastError = IllegalStateException(
@@ -387,6 +398,36 @@ class SubscriptionRepository(context: Context) {
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: SocketTimeoutException) {
+                lastError = IllegalStateException(
+                    "Doğrulama sunucusu zaman aşımına uğradı. Lütfen tekrar deneyin.",
+                    e
+                )
+                Log.w(TAG, "verifyPurchaseWithServer attempt $attempt timed out: ${e.message}")
+            } catch (e: UnknownHostException) {
+                lastError = IllegalStateException(
+                    "Doğrulama sunucusuna bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.",
+                    e
+                )
+                Log.w(TAG, "verifyPurchaseWithServer attempt $attempt DNS/host error: ${e.message}")
+            } catch (e: ConnectException) {
+                lastError = IllegalStateException(
+                    "Doğrulama sunucusuna bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.",
+                    e
+                )
+                Log.w(TAG, "verifyPurchaseWithServer attempt $attempt connect error: ${e.message}")
+            } catch (e: SSLException) {
+                lastError = IllegalStateException(
+                    "Güvenli bağlantı kurulamadı. Cihaz tarih/saat ayarlarını kontrol edin.",
+                    e
+                )
+                Log.w(TAG, "verifyPurchaseWithServer attempt $attempt SSL error: ${e.message}")
+            } catch (e: IOException) {
+                lastError = IllegalStateException(
+                    "Ağ bağlantısı kesildi. Bağlantı sağlandığında otomatik olarak tekrar denenecek.",
+                    e
+                )
+                Log.w(TAG, "verifyPurchaseWithServer attempt $attempt IO error: ${e.message}")
             } catch (e: Exception) {
                 lastError = e
                 Log.w(TAG, "verifyPurchaseWithServer attempt $attempt failed: ${e.message}")

@@ -253,10 +253,16 @@ object M3uParser {
     }
 
     /**
-     * Builds an ordered list of playback endpoints with HLS (M3U8) first, followed by HTTP/HTTPS,
-     * MPEG-TS (.ts / /mpegts), extensionless, short Xtream, Flussonic alternate manifest names,
-     * DASH (.mpd), VOD container variants, and standard Xtream ports (:8080, :8000, :25461)
-     * so HTTP 404 responses on any single format or port automatically fail over to the live stream.
+     * Builds an ordered list of playback endpoints preserving the channel's exact original URL
+     * and protocol scheme (never rewriting `.ts` into `.m3u8` ahead of the original stream and
+     * never automatically downgrading `https://` URLs to insecure plaintext `http://`).
+     *
+     * Format detection strictly matches the stream's original extension:
+     * - `.ts` / `.mts` / `.m2ts` / `.mpegts` / `/mpegts` -> [StreamFormatKind.MPEG_TS]
+     * - `.m3u8` / `.m3u` -> [StreamFormatKind.HLS]
+     * - `.mpd` -> [StreamFormatKind.DASH]
+     * - `.mp4` / `.mkv` / `.webm` / VOD paths -> [StreamFormatKind.AUTO]
+     * Same-URL format fallbacks are included only for mismatched server Content-Types.
      */
     fun buildPlaybackEndpoints(rawUrl: String): List<PlaybackEndpoint> {
         val requestInfo = extractStreamRequestInfo(rawUrl)
@@ -268,21 +274,16 @@ object M3uParser {
             lower.startsWith("content://") ||
             lower.startsWith("file://")
         ) {
-            val kind = if (lower.endsWith(".m3u8")) StreamFormatKind.HLS else StreamFormatKind.AUTO
+            val kind = when {
+                lower.endsWith(".m3u8") -> StreamFormatKind.HLS
+                lower.endsWith(".mpd") -> StreamFormatKind.DASH
+                lower.endsWith(".ts") -> StreamFormatKind.MPEG_TS
+                else -> StreamFormatKind.AUTO
+            }
             return listOf(PlaybackEndpoint(trimmed, kind, isSyntheticFallback = false))
         }
 
         val cleanBeforeQuery = lower.substringBefore('#').substringBefore('?')
-        val isProgressiveVodExt = cleanBeforeQuery.endsWith(".mp4") ||
-            cleanBeforeQuery.endsWith(".m4v") ||
-            cleanBeforeQuery.endsWith(".mkv") ||
-            cleanBeforeQuery.endsWith(".webm") ||
-            cleanBeforeQuery.endsWith(".avi") ||
-            cleanBeforeQuery.endsWith(".mov")
-        val isVodCatalogPath = cleanBeforeQuery.contains("/movie/") ||
-            cleanBeforeQuery.contains("/series/") ||
-            cleanBeforeQuery.contains("/vod/")
-
         val endpoints = mutableListOf<PlaybackEndpoint>()
 
         fun addUnique(url: String, kind: StreamFormatKind, isSynthetic: Boolean = false) {
@@ -291,222 +292,48 @@ object M3uParser {
             }
         }
 
-        fun toHttpIfHttps(url: String): String? {
-            return if (url.startsWith("https://", ignoreCase = true)) {
-                "http://" + url.substring(8)
-            } else {
-                null
-            }
-        }
-
-        fun addPortFallbacks(url: String, kind: StreamFormatKind) {
-            for (port in intArrayOf(8080, 8000, 25461)) {
-                toHttpPortVariant(url, port)?.let { addUnique(it, kind, isSynthetic = true) }
-            }
-        }
-
-        if (isProgressiveVodExt || isVodCatalogPath) {
-            if (isProgressiveVodExt) {
-                // 1. Universal progressive extractor sniffing (MP4, fMP4, MKV, WebM, TS, FLV, AVI)
-                addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = false)
-                toHttpIfHttps(trimmed)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-
-                // 2. HLS (HlsMediaSource) on exact VOD URL for panels that 302-redirect .mp4 to #EXTM3U
+        when {
+            cleanBeforeQuery.endsWith(".m3u8") || cleanBeforeQuery.endsWith(".m3u") -> {
                 addUnique(trimmed, StreamFormatKind.HLS, isSynthetic = false)
-                toHttpIfHttps(trimmed)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
+                addUnique(trimmed, StreamFormatKind.MPEG_TS, isSynthetic = true)
+                addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = true)
+            }
 
-                // 3. DASH fallback if redirected to .mpd
+            cleanBeforeQuery.endsWith(".ts") ||
+                cleanBeforeQuery.endsWith(".mts") ||
+                cleanBeforeQuery.endsWith(".m2ts") ||
+                cleanBeforeQuery.endsWith(".mpegts") ||
+                cleanBeforeQuery.endsWith("/mpegts") -> {
+                addUnique(trimmed, StreamFormatKind.MPEG_TS, isSynthetic = false)
+                addUnique(trimmed, StreamFormatKind.HLS, isSynthetic = true)
+                addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = true)
+            }
+
+            cleanBeforeQuery.endsWith(".mpd") -> {
+                addUnique(trimmed, StreamFormatKind.DASH, isSynthetic = false)
+                addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = true)
+            }
+
+            cleanBeforeQuery.endsWith(".mp4") ||
+                cleanBeforeQuery.endsWith(".m4v") ||
+                cleanBeforeQuery.endsWith(".mkv") ||
+                cleanBeforeQuery.endsWith(".webm") ||
+                cleanBeforeQuery.endsWith(".avi") ||
+                cleanBeforeQuery.endsWith(".mov") ||
+                cleanBeforeQuery.contains("/movie/") ||
+                cleanBeforeQuery.contains("/series/") ||
+                cleanBeforeQuery.contains("/vod/") -> {
+                addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = false)
+                addUnique(trimmed, StreamFormatKind.HLS, isSynthetic = true)
                 addUnique(trimmed, StreamFormatKind.DASH, isSynthetic = true)
-
-                // 4. Standard Xtream HTTP ports (:8080, :8000, :25461)
-                addPortFallbacks(trimmed, StreamFormatKind.AUTO)
-                addPortFallbacks(trimmed, StreamFormatKind.HLS)
-
-                // 5. Explicit .m3u8 path rewrite last
-                val vodHlsUrl = trimmed.replace(
-                    Regex("\\.(?:mp4|m4v|mkv|webm|avi|mov)(?=[?#]|$)", RegexOption.IGNORE_CASE),
-                    ".m3u8"
-                )
-                if (vodHlsUrl != trimmed) {
-                    addUnique(vodHlsUrl, StreamFormatKind.HLS, isSynthetic = true)
-                    toHttpIfHttps(vodHlsUrl)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-                }
-            } else {
-                // Extensionless or previously .m3u8-rewritten /movie/ or /series/ URL
-                val strippedVodBase = trimmed.replace(
-                    Regex("\\.(?:m3u8|ts)(?=[?#]|$)", RegexOption.IGNORE_CASE),
-                    ""
-                )
-                val queryIdx = strippedVodBase.indexOf('?').takeIf { it >= 0 } ?: strippedVodBase.length
-                val basePart = strippedVodBase.substring(0, queryIdx)
-                val suffixPart = strippedVodBase.substring(queryIdx)
-
-                // Try .mp4, .mkv, and extensionless VOD endpoints first before .m3u8
-                val mp4Vod = "$basePart.mp4$suffixPart"
-                val mkvVod = "$basePart.mkv$suffixPart"
-                addUnique(mp4Vod, StreamFormatKind.AUTO, isSynthetic = false)
-                toHttpIfHttps(mp4Vod)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-                addUnique(strippedVodBase, StreamFormatKind.AUTO, isSynthetic = false)
-                toHttpIfHttps(strippedVodBase)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-                addUnique(mkvVod, StreamFormatKind.AUTO, isSynthetic = true)
-                toHttpIfHttps(mkvVod)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-                addUnique("$basePart.m3u8$suffixPart", StreamFormatKind.HLS, isSynthetic = true)
-                toHttpIfHttps("$basePart.m3u8$suffixPart")?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-                addPortFallbacks(mp4Vod, StreamFormatKind.AUTO)
-                addPortFallbacks(strippedVodBase, StreamFormatKind.AUTO)
             }
-            return endpoints
-        }
 
-        // 1. Primary HLS (M3U8) endpoint + HTTP HLS variant
-        val primaryHls = toHlsStreamUrl(trimmed)
-        val wasRewrittenToHls = !trimmed.equals(primaryHls, ignoreCase = true)
-        addUnique(primaryHls, StreamFormatKind.HLS, isSynthetic = wasRewrittenToHls)
-        toHttpIfHttps(primaryHls)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-
-        // If original URL was explicitly given (e.g. .ts or .mpd or extensionless), include it directly
-        if (wasRewrittenToHls) {
-            when {
-                cleanBeforeQuery.endsWith(".mpd") -> {
-                    addUnique(trimmed, StreamFormatKind.DASH, isSynthetic = false)
-                    toHttpIfHttps(trimmed)?.let { addUnique(it, StreamFormatKind.DASH, isSynthetic = true) }
-                }
-                cleanBeforeQuery.endsWith(".ts") ||
-                    cleanBeforeQuery.endsWith(".mts") ||
-                    cleanBeforeQuery.endsWith(".m2ts") ||
-                    cleanBeforeQuery.endsWith(".mpegts") -> {
-                    addUnique(trimmed, StreamFormatKind.MPEG_TS, isSynthetic = false)
-                    toHttpIfHttps(trimmed)?.let { addUnique(it, StreamFormatKind.MPEG_TS, isSynthetic = true) }
-                    addUnique(trimmed, StreamFormatKind.HLS, isSynthetic = true)
-                    toHttpIfHttps(trimmed)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-                }
-                else -> {
-                    addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = false)
-                    toHttpIfHttps(trimmed)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-                    addUnique(trimmed, StreamFormatKind.HLS, isSynthetic = true)
-                }
+            else -> {
+                addUnique(trimmed, StreamFormatKind.AUTO, isSynthetic = false)
+                addUnique(trimmed, StreamFormatKind.HLS, isSynthetic = true)
+                addUnique(trimmed, StreamFormatKind.MPEG_TS, isSynthetic = true)
             }
         }
-
-        val fragmentSplit = primaryHls.split("#", limit = 2)
-        val withoutFragment = fragmentSplit[0]
-        val fragment = if (fragmentSplit.size > 1) "#${fragmentSplit[1]}" else ""
-        val querySplit = withoutFragment.split("?", limit = 2)
-        val baseUrl = querySplit[0]
-        val query = if (querySplit.size > 1) querySplit[1] else null
-
-        fun rebuildUrl(newBase: String, newQuery: String? = query): String {
-            return buildString {
-                append(newBase)
-                if (!newQuery.isNullOrEmpty()) {
-                    append("?")
-                    append(newQuery)
-                }
-                append(fragment)
-            }
-        }
-
-        val tsQuery = query?.replace(
-            Regex("(?i)(^|&)(output|extension|format|type|stream_format)=m3u8(?=&|$)"),
-            "$1$2=ts"
-        )
-
-        var derivedTsUrl: String? = null
-        var derivedNoExtUrl: String? = null
-
-        val schemeEnd = baseUrl.indexOf("://")
-        if (schemeEnd != -1) {
-            val pathStart = baseUrl.indexOf('/', schemeEnd + 3)
-            if (pathStart != -1) {
-                val origin = baseUrl.substring(0, pathStart)
-                val path = baseUrl.substring(pathStart)
-                val lowerPath = path.lowercase()
-
-                when {
-                    lowerPath.endsWith("/index.m3u8") -> {
-                        val prefixPath = path.dropLast("/index.m3u8".length)
-                        val flussonicTs = rebuildUrl("$origin$prefixPath/mpegts", tsQuery)
-                        derivedTsUrl = flussonicTs
-                        addUnique(flussonicTs, StreamFormatKind.MPEG_TS, isSynthetic = false)
-                        toHttpIfHttps(flussonicTs)?.let { addUnique(it, StreamFormatKind.MPEG_TS, isSynthetic = true) }
-
-                        val monoHls = rebuildUrl("$origin$prefixPath/mono.m3u8", query)
-                        addUnique(monoHls, StreamFormatKind.HLS, isSynthetic = true)
-                        toHttpIfHttps(monoHls)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-
-                        val playlistHls = rebuildUrl("$origin$prefixPath/playlist.m3u8", query)
-                        addUnique(playlistHls, StreamFormatKind.HLS, isSynthetic = true)
-                        toHttpIfHttps(playlistHls)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-
-                        if (prefixPath.isNotEmpty()) {
-                            val rawBase = rebuildUrl("$origin$prefixPath", query)
-                            derivedNoExtUrl = rawBase
-                            addUnique(rawBase, StreamFormatKind.AUTO, isSynthetic = true)
-                            toHttpIfHttps(rawBase)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-                        }
-                    }
-
-                    lowerPath.endsWith(".m3u8") -> {
-                        val withoutExt = path.dropLast(".m3u8".length)
-                        if (!withoutExt.endsWith("/") && withoutExt.isNotEmpty()) {
-                            // MPEG-TS (.ts) fallback when .m3u8 returns HTTP 404/403
-                            val tsUrl = rebuildUrl("$origin$withoutExt.ts", tsQuery)
-                            derivedTsUrl = tsUrl
-                            addUnique(tsUrl, StreamFormatKind.MPEG_TS, isSynthetic = false)
-                            toHttpIfHttps(tsUrl)?.let { addUnique(it, StreamFormatKind.MPEG_TS, isSynthetic = true) }
-                            addUnique(tsUrl, StreamFormatKind.HLS, isSynthetic = true)
-                            toHttpIfHttps(tsUrl)?.let { addUnique(it, StreamFormatKind.HLS, isSynthetic = true) }
-
-                            // Extensionless fallback (TVHeadend, Astra, Stalker, raw Xtream)
-                            val noExtUrl = rebuildUrl("$origin$withoutExt", query)
-                            derivedNoExtUrl = noExtUrl
-                            addUnique(noExtUrl, StreamFormatKind.AUTO, isSynthetic = false)
-                            toHttpIfHttps(noExtUrl)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-
-                            // Short Xtream path fallback (/live/user/pass/id -> /user/pass/id.ts and /user/pass/id)
-                            if (withoutExt.startsWith("/live/", ignoreCase = true)) {
-                                val shortPath = withoutExt.substring("/live".length)
-                                if (shortPath.count { it == '/' } == 3) {
-                                    val shortTsUrl = rebuildUrl("$origin$shortPath.ts", tsQuery)
-                                    addUnique(shortTsUrl, StreamFormatKind.MPEG_TS, isSynthetic = true)
-                                    toHttpIfHttps(shortTsUrl)?.let { addUnique(it, StreamFormatKind.MPEG_TS, isSynthetic = true) }
-
-                                    val shortUrl = rebuildUrl("$origin$shortPath", tsQuery)
-                                    addUnique(shortUrl, StreamFormatKind.AUTO, isSynthetic = true)
-                                    toHttpIfHttps(shortUrl)?.let { addUnique(it, StreamFormatKind.AUTO, isSynthetic = true) }
-                                }
-                            }
-
-                            // DASH (.mpd) fallback if stream was originally a DASH manifest rewritten to .m3u8
-                            if (lowerPath.contains("manifest") || lowerPath.contains("/dash/")) {
-                                val mpdUrl = rebuildUrl("$origin$withoutExt.mpd", query)
-                                addUnique(mpdUrl, StreamFormatKind.DASH, isSynthetic = true)
-                                toHttpIfHttps(mpdUrl)?.let { addUnique(it, StreamFormatKind.DASH, isSynthetic = true) }
-                            }
-                        }
-
-                        // Auto-sniffed fallback on primaryHls URL if server streams raw TS bytes on .m3u8
-                        addUnique(primaryHls, StreamFormatKind.AUTO, isSynthetic = true)
-                    }
-
-                    else -> {
-                        if (tsQuery != null && tsQuery != query) {
-                            val queryTsUrl = rebuildUrl(baseUrl, tsQuery)
-                            derivedTsUrl = queryTsUrl
-                            addUnique(queryTsUrl, StreamFormatKind.MPEG_TS, isSynthetic = false)
-                            toHttpIfHttps(queryTsUrl)?.let { addUnique(it, StreamFormatKind.MPEG_TS, isSynthetic = true) }
-                        }
-                        addUnique(primaryHls, StreamFormatKind.AUTO, isSynthetic = true)
-                    }
-                }
-            }
-        }
-
-        // Standard Xtream / XUI.one HTTP ports (:8080, :8000, :25461) when port 443 SSL fails
-        // and port 80 returns default Nginx 404 Not Found
-        addPortFallbacks(primaryHls, StreamFormatKind.HLS)
-        derivedTsUrl?.let { addPortFallbacks(it, StreamFormatKind.MPEG_TS) }
-        derivedNoExtUrl?.let { addPortFallbacks(it, StreamFormatKind.AUTO) }
 
         return endpoints
     }
@@ -576,11 +403,17 @@ object M3uParser {
         fun flushTextDumpBlock() {
             val url = txtStreamUrl?.takeIf { it.isNotBlank() }
             if (inTextDumpBlock && url != null) {
+                val pipeSplit = url.trim().split("|", limit = 2)
+                val preservedUrl = if (pipeSplit.size > 1 && pipeSplit[1].isNotBlank()) {
+                    "${sanitizeUrlPart(pipeSplit[0])}|${pipeSplit[1].trim()}"
+                } else {
+                    sanitizeUrlPart(pipeSplit[0])
+                }
                 channels.add(
                     Channel(
                         playlistId = playlistId,
                         name = txtTitle?.takeIf { it.isNotBlank() } ?: "Kanal $channelIndex",
-                        streamUrl = toHlsStreamUrl(url),
+                        streamUrl = preservedUrl,
                         logoUrl = txtLogoUrl?.takeIf { it.isNotBlank() },
                         category = txtCategory?.takeIf { it.isNotBlank() } ?: "Genel",
                         tvgId = null,
@@ -665,14 +498,19 @@ object M3uParser {
                 } else if (trimmed.contains("://")) {
                     flushTextDumpBlock()
 
-                    var hlsStreamUrl = toHlsStreamUrl(trimmed)
-                    if (!hlsStreamUrl.contains('|')) {
+                    val pipeSplit = trimmed.split("|", limit = 2)
+                    var preservedStreamUrl = if (pipeSplit.size > 1 && pipeSplit[1].isNotBlank()) {
+                        "${sanitizeUrlPart(pipeSplit[0])}|${pipeSplit[1].trim()}"
+                    } else {
+                        sanitizeUrlPart(pipeSplit[0])
+                    }
+                    if (!preservedStreamUrl.contains('|')) {
                         val pipeOpts = mutableListOf<String>()
                         currentVlcUserAgent?.let { pipeOpts.add("User-Agent=$it") }
                         currentVlcReferer?.let { pipeOpts.add("Referer=$it") }
                         currentVlcOrigin?.let { pipeOpts.add("Origin=$it") }
                         if (pipeOpts.isNotEmpty()) {
-                            hlsStreamUrl = "$hlsStreamUrl|${pipeOpts.joinToString("&")}"
+                            preservedStreamUrl = "$preservedStreamUrl|${pipeOpts.joinToString("&")}"
                         }
                     }
                     val finalName = currentTitle?.takeIf { it.isNotBlank() }
@@ -684,7 +522,7 @@ object M3uParser {
                         Channel(
                             playlistId = playlistId,
                             name = finalName,
-                            streamUrl = hlsStreamUrl,
+                            streamUrl = preservedStreamUrl,
                             logoUrl = currentLogo,
                             category = finalCategory,
                             tvgId = currentTvgId,

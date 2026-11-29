@@ -357,19 +357,13 @@ object StreamAccelerator {
                 }
             }
 
-            // 1. Pre-resolve DNS in parallel for unique playlist domains
+            // Pre-resolve DNS in parallel for unique playlist domains (avoid unsolicited HEAD /
+            // probes that can trigger strict IPTV panel rate limits or 1-connection locks).
             for (host in uniqueHosts) {
                 if (!CloudflareDns.isIpLiteral(host) && !CloudflareDns.isHostCached(host)) {
                     launch {
                         runCatching { CloudflareDns.lookup(host) }
                     }
-                }
-            }
-
-            // 2. Warm HTTP/TLS keep-alive sockets in sharedConnectionPool for top origins
-            for (origin in uniqueOrigins) {
-                launch {
-                    warmOriginSocketIfNeeded(origin)
                 }
             }
         }
@@ -391,9 +385,6 @@ object StreamAccelerator {
                 }
                 launch {
                     runCatching { CloudflareDns.ensureConnectedForUrl(clean) }
-                    extractOriginPrefix(clean)?.let { origin ->
-                        warmOriginSocketIfNeeded(origin)
-                    }
                 }
             }
         }

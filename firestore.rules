@@ -38,5 +38,49 @@ service cloud.firestore {
     match /play_purchase_tokens/{tokenHash} {
       allow read, write: if false;
     }
+
+    // -------------------------------------------------------------------------
+    // Soyken Play - Watch Party ("Birlikte Izle") Rules
+    // All Watch Party creates/updates/deletes are strictly performed server-side
+    // by Cloud Functions (Admin SDK). Clients may only read rooms, participants,
+    // and chat messages for rooms where they hold an active participant record.
+    // -------------------------------------------------------------------------
+    function isNonAnonymousUser() {
+      return isSignedIn()
+        && (!('firebase' in request.auth.token)
+            || !('sign_in_provider' in request.auth.token.firebase)
+            || request.auth.token.firebase.sign_in_provider != 'anonymous');
+    }
+
+    function isWatchPartyMember(roomId) {
+      return isNonAnonymousUser()
+        && isValidId(roomId)
+        && exists(/databases/$(database)/documents/watch_party_rooms/$(roomId)/participants/$(request.auth.uid));
+    }
+
+    match /watch_party_rooms/{roomId} {
+      allow get: if isWatchPartyMember(roomId);
+      allow list: if false;
+      allow create, update, delete: if false;
+
+      match /participants/{participantId} {
+        allow get, list: if isWatchPartyMember(roomId);
+        allow create, update, delete: if false;
+      }
+
+      match /messages/{messageId} {
+        allow get, list: if isWatchPartyMember(roomId);
+        allow create, update, delete: if false;
+      }
+    }
+
+    // Server-only room code collision index and rate-limiting state.
+    match /watch_party_room_codes/{roomCode} {
+      allow read, write: if false;
+    }
+
+    match /watch_party_rate_limits/{limitKey} {
+      allow read, write: if false;
+    }
   }
 }

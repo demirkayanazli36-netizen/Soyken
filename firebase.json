@@ -5,6 +5,9 @@
       "rules": "firestore.rules"
     }
   ],
+  "database": {
+    "rules": "database.rules.json"
+  },
   "functions": [
     {
       "source": "functions",
@@ -14,7 +17,8 @@
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
-        "*.local"
+        "*.local",
+        "*.test.js"
       ]
     }
   ],
@@ -22,6 +26,10 @@
     "firestore": {
       "host": "127.0.0.1",
       "port": 8085
+    },
+    "database": {
+      "host": "127.0.0.1",
+      "port": 9000
     },
     "ui": {
       "enabled": false
