@@ -10,12 +10,18 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONObject
 import java.io.IOException
 import java.net.ConnectException
@@ -23,6 +29,8 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 data class CreateRoomResponse(
     val roomId: String,
@@ -193,7 +201,7 @@ class WatchPartyApiClient(
         playbackSpeed: Float,
         liveOffsetMs: Long,
         content: WatchPartyContentDescriptor? = null,
-        onHttpAttempt: (() -> Unit)? = null
+        awaitHttpPermit: (suspend () -> Boolean)? = null
     ): Result<PlaybackCommandResponse> {
         val payload = JSONObject().apply {
             put("roomId", roomId.trim())
@@ -215,9 +223,12 @@ class WatchPartyApiClient(
         return postJson(
             endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
             bodyJson = payload,
-            onHttpAttempt = {
-                attempts += 1
-                onHttpAttempt?.invoke()
+            awaitHttpPermit = {
+                val allowed = awaitHttpPermit?.invoke() ?: true
+                if (allowed) {
+                    attempts += 1
+                }
+                allowed
             }
         ) { json ->
             PlaybackCommandResponse(
@@ -248,9 +259,10 @@ class WatchPartyApiClient(
     private suspend fun <T> postJson(
         endpoint: String,
         bodyJson: JSONObject,
-        onHttpAttempt: (() -> Unit)? = null,
+        awaitHttpPermit: (suspend () -> Boolean)? = null,
         parser: (JSONObject) -> T
     ): Result<T> = withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
         val user = resolveFirebaseAuth()?.currentUser
         if (user == null || user.isAnonymous) {
             return@withContext Result.failure(WatchPartyError.NotSignedIn)
@@ -288,19 +300,13 @@ class WatchPartyApiClient(
                     requestBuilder.header("X-Firebase-AppCheck", appCheckToken)
                 }
 
-                httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    WatchPartyHttpResponse(
-                        code = response.code,
-                        body = response.body?.string().orEmpty(),
-                        retryAfterHeader = response.header("Retry-After")
-                    )
-                }
+                executeCancellableCall(httpClient.newCall(requestBuilder.build()))
             },
             parseSuccess = { responseBody ->
                 val json = if (responseBody.isBlank()) JSONObject() else JSONObject(responseBody)
                 parser(json)
             },
-            onHttpAttempt = onHttpAttempt,
+            awaitHttpPermit = awaitHttpPermit,
             logWarn = { msg -> Log.w(TAG, msg) },
             logError = { msg, err -> Log.e(TAG, msg, err) }
         )
@@ -312,6 +318,80 @@ class WatchPartyApiClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         /**
+         * Coroutine-cancellable OkHttp [Call] executor.
+         *
+         * Guarantees:
+         * - Calls [Call.cancel] immediately when the enclosing coroutine is cancelled.
+         * - Always closes the OkHttp [Response] / [okhttp3.ResponseBody] via `use` on every path
+         *   (normal completion, early cancellation, IO error while reading body, or unexpected error).
+         * - Propagates [CancellationException] directly instead of converting cancellation into a
+         *   normal network failure.
+         */
+        internal suspend fun executeCancellableCall(call: Call): WatchPartyHttpResponse =
+            suspendCancellableCoroutine { continuation ->
+                continuation.invokeOnCancellation {
+                    runCatching { call.cancel() }
+                }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (continuation.isCancelled || call.isCanceled()) {
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(
+                                    CancellationException("Watch Party HTTP call cancelled", e)
+                                )
+                            }
+                            return
+                        }
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(e)
+                        }
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        response.use { res ->
+                            if (continuation.isCancelled || call.isCanceled()) {
+                                if (continuation.isActive) {
+                                    continuation.resumeWithException(
+                                        CancellationException("Watch Party HTTP response cancelled")
+                                    )
+                                }
+                                return
+                            }
+                            try {
+                                val bodyText = res.body?.string().orEmpty()
+                                val mapped = WatchPartyHttpResponse(
+                                    code = res.code,
+                                    body = bodyText,
+                                    retryAfterHeader = res.header("Retry-After")
+                                )
+                                if (continuation.isActive && !call.isCanceled()) {
+                                    continuation.resume(mapped)
+                                } else if (continuation.isActive) {
+                                    continuation.resumeWithException(
+                                        CancellationException("Watch Party HTTP response cancelled")
+                                    )
+                                }
+                            } catch (e: IOException) {
+                                if (continuation.isCancelled || call.isCanceled()) {
+                                    if (continuation.isActive) {
+                                        continuation.resumeWithException(
+                                            CancellationException("Watch Party HTTP response read cancelled", e)
+                                        )
+                                    }
+                                } else if (continuation.isActive) {
+                                    continuation.resumeWithException(e)
+                                }
+                            } catch (e: Throwable) {
+                                if (continuation.isActive) {
+                                    continuation.resumeWithException(e)
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+
+        /**
          * Pure, unit-testable HTTP & credential-refresh executor for Watch Party POST endpoints.
          *
          * Rules enforced strictly:
@@ -319,6 +399,11 @@ class WatchPartyApiClient(
          * - Automatic retry is permitted ONLY when the server explicitly responds HTTP 401 with:
          *   - `INVALID_APP_CHECK_TOKEN` or `MISSING_APP_CHECK_TOKEN` -> forces App Check refresh
          *   - `INVALID_AUTH_TOKEN` -> forces Firebase ID token refresh (`getIdToken(true)`)
+         * - BOTH the initial HTTP request AND any automatic 401 retry MUST acquire a suspendable
+         *   dispatch permit via [awaitHttpPermit] strictly before [executeHttp] is invoked.
+         *   If the coroutine is cancelled or the permit gate rejects (e.g. room switched during
+         *   token refresh or rate-limit wait), [CancellationException] is thrown and NO HTTP
+         *   request is sent.
          * - Network errors, timeouts, SSL failures, HTTP 5xx, and non-auth errors NEVER retry.
          */
         internal suspend fun <T> executeAuthenticatedPost(
@@ -327,7 +412,7 @@ class WatchPartyApiClient(
             getAppCheckToken: suspend (forceRefresh: Boolean) -> String?,
             executeHttp: suspend (idToken: String, appCheckToken: String?) -> WatchPartyHttpResponse,
             parseSuccess: (String) -> T,
-            onHttpAttempt: (() -> Unit)? = null,
+            awaitHttpPermit: (suspend () -> Boolean)? = null,
             logWarn: (String) -> Unit = {},
             logError: (String, Throwable?) -> Unit = { _, _ -> }
         ): Result<T> {
@@ -337,8 +422,11 @@ class WatchPartyApiClient(
             var cachedAppCheckToken: String? = null
 
             for (attempt in 0..MAX_AUTOMATIC_AUTH_RETRIES) {
+                currentCoroutineContext().ensureActive()
+
                 val idToken = if (cachedIdToken == null || forceRefreshAuth) {
                     val fresh = getAuthToken(forceRefreshAuth)
+                    currentCoroutineContext().ensureActive()
                     forceRefreshAuth = false
                     cachedIdToken = fresh
                     fresh
@@ -352,6 +440,7 @@ class WatchPartyApiClient(
 
                 val appCheckToken = if (attempt == 0 || forceRefreshAppCheck) {
                     val fresh = getAppCheckToken(forceRefreshAppCheck)
+                    currentCoroutineContext().ensureActive()
                     forceRefreshAppCheck = false
                     cachedAppCheckToken = fresh
                     fresh
@@ -360,7 +449,12 @@ class WatchPartyApiClient(
                 }
 
                 try {
-                    onHttpAttempt?.invoke()
+                    currentCoroutineContext().ensureActive()
+                    if (awaitHttpPermit != null && !awaitHttpPermit.invoke()) {
+                        throw CancellationException("Watch Party HTTP dispatch aborted before send")
+                    }
+                    currentCoroutineContext().ensureActive()
+
                     val response = executeHttp(idToken, appCheckToken)
                     if (response.isSuccessful) {
                         return Result.success(parseSuccess(response.body))

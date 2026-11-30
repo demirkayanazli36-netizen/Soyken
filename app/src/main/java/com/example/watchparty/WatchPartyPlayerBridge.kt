@@ -4,7 +4,9 @@ import com.example.data.model.Channel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlin.coroutines.ContinuationInterceptor
 import kotlin.math.abs
@@ -207,22 +209,67 @@ class WatchPartyHostCommandRateLimiter(
     val windowMs: Long = WatchPartyConfig.PLAYBACK_COMMAND_RATE_WINDOW_MS,
     val maxRequestsPerWindow: Int = WatchPartyConfig.MAX_HTTP_PLAYBACK_COMMANDS_PER_15SEC
 ) {
+    private val lock = Any()
     private val attemptTimestampsMonoMs = ArrayDeque<Long>()
     private var lastAttemptMonoMs: Long = Long.MIN_VALUE
     private var serverBlockedUntilMonoMs: Long = Long.MIN_VALUE
     private var activeRoomId: String? = null
 
-    fun bindRoom(roomId: String?) {
+    fun bindRoom(roomId: String?) = synchronized(lock) {
         if (roomId != null && activeRoomId != null && activeRoomId != roomId) {
-            reset()
+            resetLocked()
         }
         if (roomId != null) {
             activeRoomId = roomId
         }
     }
 
-    fun recordHttpAttempt(nowMonoMs: Long) {
-        pruneExpired(nowMonoMs)
+    fun recordHttpAttempt(nowMonoMs: Long) = synchronized(lock) {
+        recordHttpAttemptLocked(nowMonoMs)
+    }
+
+    fun recordServerRetryAfter(retryAfterMs: Long, nowMonoMs: Long) = synchronized(lock) {
+        val safeRetryAfterMs = retryAfterMs.coerceIn(1_000L, 60_000L)
+        val blockedUntil = nowMonoMs + safeRetryAfterMs
+        serverBlockedUntilMonoMs = if (serverBlockedUntilMonoMs == Long.MIN_VALUE) {
+            blockedUntil
+        } else {
+            maxOf(serverBlockedUntilMonoMs, blockedUntil)
+        }
+    }
+
+    fun computeDelayUntilNextAllowedMs(nowMonoMs: Long): Long = synchronized(lock) {
+        computeDelayUntilNextAllowedMsLocked(nowMonoMs)
+    }
+
+    /**
+     * Atomically checks whether an actual wire HTTP request is permitted right now.
+     * - Returns `0L` AND reserves the budget slot immediately if permitted.
+     * - Returns `> 0L` (exact monotonic wait duration in ms) WITHOUT recording any attempt
+     *   if blocked by the 550 ms minimum spacing, the 28 / 15 s sliding window cap, or a
+     *   server `Retry-After` cooldown.
+     */
+    fun tryReserveOrComputeDelayMs(nowMonoMs: Long): Long = synchronized(lock) {
+        val waitMs = computeDelayUntilNextAllowedMsLocked(nowMonoMs)
+        if (waitMs > 0L) {
+            waitMs
+        } else {
+            recordHttpAttemptLocked(nowMonoMs)
+            0L
+        }
+    }
+
+    fun recentAttemptCount(nowMonoMs: Long): Int = synchronized(lock) {
+        pruneExpiredLocked(nowMonoMs)
+        attemptTimestampsMonoMs.size
+    }
+
+    fun reset() = synchronized(lock) {
+        resetLocked()
+    }
+
+    private fun recordHttpAttemptLocked(nowMonoMs: Long) {
+        pruneExpiredLocked(nowMonoMs)
         attemptTimestampsMonoMs.addLast(nowMonoMs)
         while (attemptTimestampsMonoMs.size > MAX_RETAINED_TIMESTAMPS) {
             attemptTimestampsMonoMs.removeFirst()
@@ -234,18 +281,8 @@ class WatchPartyHostCommandRateLimiter(
         }
     }
 
-    fun recordServerRetryAfter(retryAfterMs: Long, nowMonoMs: Long) {
-        val safeRetryAfterMs = retryAfterMs.coerceIn(1_000L, 60_000L)
-        val blockedUntil = nowMonoMs + safeRetryAfterMs
-        serverBlockedUntilMonoMs = if (serverBlockedUntilMonoMs == Long.MIN_VALUE) {
-            blockedUntil
-        } else {
-            maxOf(serverBlockedUntilMonoMs, blockedUntil)
-        }
-    }
-
-    fun computeDelayUntilNextAllowedMs(nowMonoMs: Long): Long {
-        pruneExpired(nowMonoMs)
+    private fun computeDelayUntilNextAllowedMsLocked(nowMonoMs: Long): Long {
+        pruneExpiredLocked(nowMonoMs)
 
         val spacingDelayMs = if (lastAttemptMonoMs != Long.MIN_VALUE) {
             (lastAttemptMonoMs + minIntervalMs - nowMonoMs).coerceAtLeast(0L)
@@ -254,8 +291,7 @@ class WatchPartyHostCommandRateLimiter(
         }
 
         val windowDelayMs = if (attemptTimestampsMonoMs.size >= maxRequestsPerWindow) {
-            // If Auth/App Check retries pushed the count above maxRequestsPerWindow,
-            // wait until enough old entries expire to drop count below maxRequestsPerWindow.
+            // Wait until enough old entries expire to drop count below maxRequestsPerWindow.
             val overflowIndex = (attemptTimestampsMonoMs.size - maxRequestsPerWindow)
                 .coerceIn(0, attemptTimestampsMonoMs.size - 1)
             val thresholdTs = attemptTimestampsMonoMs[overflowIndex]
@@ -273,19 +309,14 @@ class WatchPartyHostCommandRateLimiter(
         return maxOf(spacingDelayMs, windowDelayMs, serverCooldownMs)
     }
 
-    fun recentAttemptCount(nowMonoMs: Long): Int {
-        pruneExpired(nowMonoMs)
-        return attemptTimestampsMonoMs.size
-    }
-
-    fun reset() {
+    private fun resetLocked() {
         attemptTimestampsMonoMs.clear()
         lastAttemptMonoMs = Long.MIN_VALUE
         serverBlockedUntilMonoMs = Long.MIN_VALUE
         activeRoomId = null
     }
 
-    private fun pruneExpired(nowMonoMs: Long) {
+    private fun pruneExpiredLocked(nowMonoMs: Long) {
         while (attemptTimestampsMonoMs.isNotEmpty() &&
             nowMonoMs - attemptTimestampsMonoMs.first() >= windowMs
         ) {
@@ -304,10 +335,15 @@ class WatchPartyHostCommandRateLimiter(
  * Guarantees:
  * - Strictly O(1) memory: at most 1 in-flight HTTP request + 1 coalesced pending slot + 1 worker Job.
  *   Never spawns unbounded waiting coroutines (unlike a Mutex per caller).
- * - ALL host playback actions (`PLAY`, `PAUSE`, `SEEK`, `RESUME`, `CONTENT_CHANGE`) pass through
- *   the same single-flight queue and monotonic rate-limiter (`550 ms` min interval, `28 / 15s` cap).
- * - Epoch token (`sessionEpoch`) guarantees delayed HTTP responses from a previous room, signed-out
- *   session, or halted Premium host can NEVER mutate the current room's state.
+ * - ALL host playback actions (`PLAY`, `PAUSE`, `SEEK`, `RESUME`, `CONTENT_CHANGE`) AND all automatic
+ *   401 Auth / App Check retry HTTP calls acquire a suspendable dispatch permit before wire send
+ *   (`550 ms` min interval, `28 / 15s` sliding window cap, and `Retry-After` cooldown).
+ * - Prioritizes the latest pending `CONTENT_CHANGE` target over an older in-flight `CONTENT_CHANGE`
+ *   so fast `B -> C -> PAUSE/SEEK(C)` transitions preserve C's intent while rejecting stale B commands.
+ * - Epoch-isolated in-flight flight entries prevent a cancelling old worker from ever clobbering a
+ *   newer worker's `inFlightCommand`, counters, or `workerJob`.
+ * - Same-room retiring-job barrier prevents dispatching a new HTTP request for the same room until
+ *   any cancelling prior HTTP call for that room has fully completed teardown.
  * - On `429 RATE_LIMITED`: respects server `Retry-After` and permits at most ONE controlled deferred
  *   delivery per logical command (no uncontrolled retry loops; latest user intent preserved).
  * - On ambiguous failures (timeout, connection drop, 5xx): NEVER blindly re-sends the old command;
@@ -319,7 +355,7 @@ class WatchPartyHostCommandQueue(
     private val canExecuteForRoom: (roomId: String) -> Boolean,
     private val executeCommand: suspend (
         command: WatchPartyPendingHostCommand,
-        onHttpAttempt: () -> Unit
+        awaitHttpPermit: suspend () -> Boolean
     ) -> Result<PlaybackCommandResponse>,
     private val onCommandBeforeExecute: (WatchPartyPendingHostCommand) -> Unit = {},
     private val onCommandSucceeded: (WatchPartyPendingHostCommand, PlaybackCommandResponse) -> Unit,
@@ -327,6 +363,14 @@ class WatchPartyHostCommandQueue(
     private val delayFn: suspend (Long) -> Unit = { delay(it) },
     explicitMonotonicClockMs: (() -> Long)? = null
 ) {
+    private data class InFlightEntry(
+        val flightId: Long,
+        val epoch: Long,
+        val roomId: String,
+        val command: WatchPartyPendingHostCommand
+    )
+
+    private val queueLock = Any()
     private val hasExplicitClock: Boolean = explicitMonotonicClockMs != null
     private val rawMonotonicClockMs: () -> Long = explicitMonotonicClockMs ?: { System.nanoTime() / 1_000_000L }
     private val isVirtualTestDispatcher: Boolean = !hasExplicitClock &&
@@ -335,146 +379,284 @@ class WatchPartyHostCommandQueue(
 
     private var boundRoomId: String? = null
     private var sessionEpoch: Long = 0L
-    private var inFlightCommand: WatchPartyPendingHostCommand? = null
+    private var nextFlightId: Long = 0L
     private var pendingCommand: WatchPartyPendingHostCommand? = null
     private var pendingRateLimitRetriesUsed: Int = 0
     private var workerJob: Job? = null
-    private var activeInFlightCount: Int = 0
+    private val activeFlights = LinkedHashMap<Long, InFlightEntry>()
+    private val retiringJobsByRoom = HashMap<String, MutableList<Job>>()
+    private val maxConcurrentPerRoomObserved = HashMap<String, Int>()
     private var maxConcurrentInFlightObserved: Int = 0
 
-    private fun nowMonoMs(): Long = rawMonotonicClockMs() + virtualDelayCompensatedMs
+    private fun nowMonoMs(): Long = synchronized(queueLock) {
+        rawMonotonicClockMs() + virtualDelayCompensatedMs
+    }
 
-    fun enqueue(command: WatchPartyPendingHostCommand) {
-        if (!canExecuteForRoom(command.roomId)) return
-
-        if (boundRoomId != null && boundRoomId != command.roomId) {
-            clear()
-        }
-        boundRoomId = command.roomId
-        rateLimiter.bindRoom(command.roomId)
-
-        // Never allow an old-content SEEK/command to queue behind an in-flight CONTENT_CHANGE to a different contentId.
-        val active = inFlightCommand
-        if (active != null &&
-            active.action == WatchPartyPlaybackAction.CONTENT_CHANGE &&
-            command.action != WatchPartyPlaybackAction.CONTENT_CHANGE
-        ) {
-            val activeContentId = active.content?.contentId.orEmpty()
-            if (activeContentId.isNotBlank() &&
-                command.sourceContentId.isNotBlank() &&
-                command.sourceContentId != activeContentId
-            ) {
-                return
-            }
-        }
-
-        val currentPending = pendingCommand
-        pendingCommand = if (currentPending == null) {
-            command
-        } else {
-            mergePendingHostCommands(currentPending, command)
-        }
-        pendingRateLimitRetriesUsed = 0
-
-        if (workerJob?.isActive != true) {
-            val launchEpoch = sessionEpoch
-            workerJob = scope.launch {
-                runWorkerLoop(launchEpoch)
+    private suspend fun delayWithClockCompensation(waitMs: Long) {
+        if (waitMs <= 0L) return
+        val beforeRaw = rawMonotonicClockMs()
+        delayFn(waitMs)
+        if (isVirtualTestDispatcher) {
+            val realElapsed = (rawMonotonicClockMs() - beforeRaw).coerceAtLeast(0L)
+            if (realElapsed < waitMs) {
+                synchronized(queueLock) {
+                    virtualDelayCompensatedMs += (waitMs - realElapsed)
+                }
             }
         }
     }
 
+    fun enqueue(command: WatchPartyPendingHostCommand) {
+        if (!canExecuteForRoom(command.roomId)) return
+
+        var jobToCancelOnRoomSwitch: Job? = null
+        synchronized(queueLock) {
+            if (boundRoomId != null && boundRoomId != command.roomId) {
+                jobToCancelOnRoomSwitch = clearLocked()
+            }
+            boundRoomId = command.roomId
+            rateLimiter.bindRoom(command.roomId)
+
+            val currentPending = pendingCommand
+            val active = activeFlights.values.lastOrNull {
+                it.epoch == sessionEpoch && it.roomId == command.roomId
+            }?.command
+
+            // Prioritize the latest pending CONTENT_CHANGE target (e.g. C) over an older in-flight
+            // CONTENT_CHANGE (e.g. B). Only filter against the in-flight CONTENT_CHANGE when no
+            // newer CONTENT_CHANGE is pending; otherwise mergePendingHostCommands validates against C.
+            if (command.action != WatchPartyPlaybackAction.CONTENT_CHANGE) {
+                val hasPendingContentChange =
+                    currentPending?.action == WatchPartyPlaybackAction.CONTENT_CHANGE
+                if (!hasPendingContentChange &&
+                    active != null &&
+                    active.action == WatchPartyPlaybackAction.CONTENT_CHANGE
+                ) {
+                    val activeContentId = active.content?.contentId.orEmpty()
+                    if (activeContentId.isNotBlank() &&
+                        command.sourceContentId.isNotBlank() &&
+                        command.sourceContentId != activeContentId
+                    ) {
+                        return
+                    }
+                }
+            }
+
+            pendingCommand = if (currentPending == null) {
+                command
+            } else {
+                mergePendingHostCommands(currentPending, command)
+            }
+            pendingRateLimitRetriesUsed = 0
+
+            if (workerJob?.isActive != true) {
+                val launchEpoch = sessionEpoch
+                workerJob = scope.launch {
+                    runWorkerLoop(launchEpoch)
+                }
+            }
+        }
+        jobToCancelOnRoomSwitch?.cancel()
+    }
+
     fun clear() {
+        val jobToCancel = synchronized(queueLock) {
+            clearLocked()
+        }
+        jobToCancel?.cancel()
+    }
+
+    private fun clearLocked(): Job? {
         sessionEpoch += 1L
+        val previousRoomId = boundRoomId
+        val previousJob = workerJob
         boundRoomId = null
         pendingCommand = null
         pendingRateLimitRetriesUsed = 0
-        workerJob?.cancel()
         workerJob = null
+
+        if (previousRoomId != null && previousJob != null && !previousJob.isCompleted) {
+            retiringJobsByRoom.getOrPut(previousRoomId) { mutableListOf() }.add(previousJob)
+            previousJob.invokeOnCompletion {
+                synchronized(queueLock) {
+                    val list = retiringJobsByRoom[previousRoomId]
+                    list?.remove(previousJob)
+                    if (list != null && list.isEmpty()) {
+                        retiringJobsByRoom.remove(previousRoomId)
+                    }
+                }
+            }
+        }
+        return previousJob
+    }
+
+    fun bindRoom(roomId: String) {
+        synchronized(queueLock) {
+            boundRoomId = roomId
+            rateLimiter.bindRoom(roomId)
+        }
     }
 
     fun resetRateLimitWindow() {
         rateLimiter.reset()
     }
 
-    fun hasPending(): Boolean = pendingCommand != null
+    fun hasPending(): Boolean = synchronized(queueLock) { pendingCommand != null }
 
-    fun pendingSnapshot(): WatchPartyPendingHostCommand? = pendingCommand
+    fun pendingSnapshot(): WatchPartyPendingHostCommand? = synchronized(queueLock) { pendingCommand }
 
-    fun inFlightCount(): Int = activeInFlightCount
+    fun inFlightCommandSnapshot(): WatchPartyPendingHostCommand? = synchronized(queueLock) {
+        activeFlights.values.lastOrNull { it.epoch == sessionEpoch }?.command
+    }
 
-    fun maxObservedConcurrentInFlight(): Int = maxConcurrentInFlightObserved
+    fun inFlightCount(): Int = synchronized(queueLock) {
+        activeFlights.values.count { it.epoch == sessionEpoch }
+    }
 
-    fun isWorkerActive(): Boolean = workerJob?.isActive == true
+    fun totalInFlightCount(): Int = synchronized(queueLock) { activeFlights.size }
+
+    fun maxObservedConcurrentInFlight(): Int = synchronized(queueLock) { maxConcurrentInFlightObserved }
+
+    fun maxObservedConcurrentForRoom(roomId: String): Int = synchronized(queueLock) {
+        maxConcurrentPerRoomObserved[roomId] ?: 0
+    }
+
+    fun isWorkerActive(): Boolean = synchronized(queueLock) { workerJob?.isActive == true }
 
     fun recentHttpAttemptCount(): Int = rateLimiter.recentAttemptCount(nowMonoMs())
 
+    /**
+     * Suspendable HTTP dispatch permit gate invoked strictly BEFORE EVERY actual wire HTTP call
+     * (both initial attempt and any automatic 401 Auth / App Check retry).
+     *
+     * Enforces:
+     * - Coroutine cancellation checks before and after waiting.
+     * - Monotonic minimum spacing (550 ms), sliding 15 s window (max 28), and `Retry-After` cooldown.
+     * - Atomic epoch + room + host eligibility verification immediately coupled with slot reservation
+     *   so an invalidated session NEVER sends an HTTP request and NEVER records a fake attempt.
+     */
+    private suspend fun awaitAndReserveHttpPermit(launchEpoch: Long, roomId: String): Boolean {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (!canExecuteForRoom(roomId)) return false
+
+            val waitMs = synchronized(queueLock) {
+                if (launchEpoch != sessionEpoch || boundRoomId != roomId) {
+                    return false
+                }
+                rateLimiter.tryReserveOrComputeDelayMs(nowMonoMs())
+            }
+
+            if (waitMs <= 0L) {
+                return true
+            }
+            delayWithClockCompensation(waitMs)
+        }
+    }
+
     private suspend fun runWorkerLoop(launchEpoch: Long) {
+        val selfJob = currentCoroutineContext()[Job]
         try {
-            while (launchEpoch == sessionEpoch) {
-                val peek = pendingCommand ?: break
-                if (boundRoomId != peek.roomId || !canExecuteForRoom(peek.roomId)) {
-                    pendingCommand = null
-                    pendingRateLimitRetriesUsed = 0
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val peek = synchronized(queueLock) {
+                    if (launchEpoch != sessionEpoch) {
+                        null
+                    } else {
+                        pendingCommand
+                    }
+                } ?: break
+
+                val stillBound = synchronized(queueLock) {
+                    launchEpoch == sessionEpoch && boundRoomId == peek.roomId
+                }
+                if (!stillBound || !canExecuteForRoom(peek.roomId)) {
+                    synchronized(queueLock) {
+                        if (launchEpoch == sessionEpoch) {
+                            pendingCommand = null
+                            pendingRateLimitRetriesUsed = 0
+                        }
+                    }
                     break
                 }
 
-                val waitMs = rateLimiter.computeDelayUntilNextAllowedMs(nowMonoMs())
-                if (waitMs > 0L) {
-                    val beforeRaw = rawMonotonicClockMs()
-                    delayFn(waitMs)
-                    if (isVirtualTestDispatcher) {
-                        val realElapsed = (rawMonotonicClockMs() - beforeRaw).coerceAtLeast(0L)
-                        if (realElapsed < waitMs) {
-                            virtualDelayCompensatedMs += (waitMs - realElapsed)
-                        }
-                    }
-                    // Loop back to re-check epoch, eligibility, and any freshly merged pending command.
+                // Never dispatch a new HTTP call for the same room until any cancelling prior HTTP
+                // call for that same room has finished terminating.
+                val retiringSameRoomJobs = synchronized(queueLock) {
+                    retiringJobsByRoom[peek.roomId]
+                        ?.filter { it !== selfJob && !it.isCompleted }
+                        .orEmpty()
+                }
+                if (retiringSameRoomJobs.isNotEmpty()) {
+                    retiringSameRoomJobs.forEach { it.join() }
                     continue
                 }
 
-                val toSend = pendingCommand ?: break
-                val retriesAlreadyUsed = pendingRateLimitRetriesUsed
-                pendingCommand = null
-                pendingRateLimitRetriesUsed = 0
-
-                if (boundRoomId != toSend.roomId || !canExecuteForRoom(toSend.roomId)) {
-                    break
+                // Pre-pop rate-limit wait (WITHOUT reserving yet) so newer user commands arriving
+                // during cooldown can still coalesce into pendingCommand before dispatch freezes.
+                val preWaitMs = rateLimiter.computeDelayUntilNextAllowedMs(nowMonoMs())
+                if (preWaitMs > 0L) {
+                    delayWithClockCompensation(preWaitMs)
+                    continue
                 }
 
-                inFlightCommand = toSend
-                activeInFlightCount += 1
-                if (activeInFlightCount > maxConcurrentInFlightObserved) {
-                    maxConcurrentInFlightObserved = activeInFlightCount
+                var poppedRetriesUsed = 0
+                var myFlightId = 0L
+                val toSend = synchronized(queueLock) {
+                    if (launchEpoch != sessionEpoch) return@synchronized null
+                    val next = pendingCommand ?: return@synchronized null
+                    if (boundRoomId != next.roomId) return@synchronized null
+                    pendingCommand = null
+                    poppedRetriesUsed = pendingRateLimitRetriesUsed
+                    pendingRateLimitRetriesUsed = 0
+
+                    myFlightId = ++nextFlightId
+                    activeFlights[myFlightId] = InFlightEntry(
+                        flightId = myFlightId,
+                        epoch = launchEpoch,
+                        roomId = next.roomId,
+                        command = next
+                    )
+                    val totalActive = activeFlights.size
+                    if (totalActive > maxConcurrentInFlightObserved) {
+                        maxConcurrentInFlightObserved = totalActive
+                    }
+                    val roomActive = activeFlights.values.count { it.roomId == next.roomId }
+                    val prevRoomMax = maxConcurrentPerRoomObserved[next.roomId] ?: 0
+                    if (roomActive > prevRoomMax) {
+                        maxConcurrentPerRoomObserved[next.roomId] = roomActive
+                    }
+                    next
+                } ?: break
+
+                if (!canExecuteForRoom(toSend.roomId)) {
+                    synchronized(queueLock) {
+                        activeFlights.remove(myFlightId)
+                    }
+                    break
                 }
 
                 onCommandBeforeExecute(toSend)
 
                 val result = try {
-                    var attemptRecorded = false
-                    val res = executeCommand(toSend) {
-                        attemptRecorded = true
-                        rateLimiter.recordHttpAttempt(nowMonoMs())
+                    executeCommand(toSend) {
+                        awaitAndReserveHttpPermit(launchEpoch = launchEpoch, roomId = toSend.roomId)
                     }
-                    if (!attemptRecorded && res.isSuccess) {
-                        val attempts = res.getOrNull()?.httpAttempts?.coerceAtLeast(1) ?: 1
-                        repeat(attempts) { rateLimiter.recordHttpAttempt(nowMonoMs()) }
-                    }
-                    res
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
                     Result.failure(e)
                 } finally {
-                    activeInFlightCount = (activeInFlightCount - 1).coerceAtLeast(0)
-                    inFlightCommand = null
+                    synchronized(queueLock) {
+                        activeFlights.remove(myFlightId)
+                    }
                 }
 
                 // Stale-response guard: discard delayed HTTP result if room/session/epoch changed while in-flight.
-                if (launchEpoch != sessionEpoch ||
-                    boundRoomId != toSend.roomId ||
-                    !canExecuteForRoom(toSend.roomId)
-                ) {
+                val stillCurrentAfterExecute = synchronized(queueLock) {
+                    launchEpoch == sessionEpoch && boundRoomId == toSend.roomId
+                } && canExecuteForRoom(toSend.roomId)
+                if (!stillCurrentAfterExecute) {
                     break
                 }
 
@@ -488,12 +670,19 @@ class WatchPartyHostCommandQueue(
                                 retryAfterMs = mapped.retryAfterMs,
                                 nowMonoMs = nowMonoMs()
                             )
-                            val canDeferOnce = retriesAlreadyUsed < MAX_RATE_LIMIT_RETRIES_PER_COMMAND &&
-                                pendingCommand == null &&
-                                canExecuteForRoom(toSend.roomId)
+                            val canDeferOnce = synchronized(queueLock) {
+                                launchEpoch == sessionEpoch &&
+                                    boundRoomId == toSend.roomId &&
+                                    poppedRetriesUsed < MAX_RATE_LIMIT_RETRIES_PER_COMMAND &&
+                                    pendingCommand == null
+                            } && canExecuteForRoom(toSend.roomId)
                             if (canDeferOnce) {
-                                pendingCommand = toSend
-                                pendingRateLimitRetriesUsed = retriesAlreadyUsed + 1
+                                synchronized(queueLock) {
+                                    if (launchEpoch == sessionEpoch && pendingCommand == null) {
+                                        pendingCommand = toSend
+                                        pendingRateLimitRetriesUsed = poppedRetriesUsed + 1
+                                    }
+                                }
                                 onCommandFailed(toSend, err, true)
                             } else {
                                 onCommandFailed(toSend, err, false)
@@ -504,8 +693,12 @@ class WatchPartyHostCommandQueue(
                         is WatchPartyError.RoomNotFound,
                         is WatchPartyError.UnauthorizedHostAction,
                         is WatchPartyError.NotSignedIn -> {
-                            pendingCommand = null
-                            pendingRateLimitRetriesUsed = 0
+                            synchronized(queueLock) {
+                                if (launchEpoch == sessionEpoch) {
+                                    pendingCommand = null
+                                    pendingRateLimitRetriesUsed = 0
+                                }
+                            }
                             onCommandFailed(toSend, err, false)
                             return
                         }
@@ -517,8 +710,10 @@ class WatchPartyHostCommandQueue(
                 }
             }
         } finally {
-            if (launchEpoch == sessionEpoch) {
-                workerJob = null
+            synchronized(queueLock) {
+                if (workerJob === selfJob) {
+                    workerJob = null
+                }
             }
         }
     }

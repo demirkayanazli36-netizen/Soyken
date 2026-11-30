@@ -30,24 +30,44 @@ import com.example.watchparty.WatchPartyRoomStatus
 import com.example.watchparty.WatchPartySessionController
 import com.example.watchparty.WatchPartySyncEvent
 import com.example.watchparty.WatchPartyUiState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.MediaType
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class WatchPartyCommandQueueHardeningTest {
@@ -492,7 +512,7 @@ class WatchPartyCommandQueueHardeningTest {
 
     @Test
     fun authAndAppCheckRetries_areCountedInRealHttpSlidingWindowBudget() = runTest {
-        // Part A: Verify WatchPartyApiClient.executeAuthenticatedPost fires onHttpAttempt for every wire call (2 on 401 retry)
+        // Part A: Verify WatchPartyApiClient.executeAuthenticatedPost calls awaitHttpPermit for every wire call (2 on 401 retry)
         var wireAttempts = 0
         val apiResult = WatchPartyApiClient.executeAuthenticatedPost(
             endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
@@ -506,12 +526,15 @@ class WatchPartyCommandQueueHardeningTest {
                 }
             },
             parseSuccess = { it },
-            onHttpAttempt = { wireAttempts += 1 }
+            awaitHttpPermit = {
+                wireAttempts += 1
+                true
+            }
         )
         assertTrue(apiResult.isSuccess)
         assertEquals(2, wireAttempts)
 
-        // Part B: Verify WatchPartySessionController counts 2 wire attempts per Auth/AppCheck retry toward the 28/15s budget
+        // Part B: Verify WatchPartySessionController counts 2 wire attempts per Auth/AppCheck retry toward the budget
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         try {
             val rateLimiter = WatchPartyHostCommandRateLimiter(
@@ -535,18 +558,20 @@ class WatchPartyCommandQueueHardeningTest {
             controller.createRoom(makeDescriptor("movie_a", "Movie A"))
             advanceUntilIdle()
 
-            // Logical command #1 -> consumes 2 wire attempts
+            // Logical command #1 -> consumes 2 wire attempts spaced by >=550ms
             controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 1_000L, true)
+            advanceTimeBy(600L)
             runCurrent()
             assertEquals(2, controller.recentHostHttpAttemptCount())
 
             // Logical command #2 after 600ms -> consumes 2 more wire attempts -> budget reaches 4/4!
             advanceTimeBy(600L)
             controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PAUSE, 2_000L, false)
+            advanceTimeBy(600L)
             runCurrent()
             assertEquals(4, controller.recentHostHttpAttemptCount())
 
-            // Logical command #3 after 600ms -> MUST be delayed until 15_000ms window rolls (NOT sent at 1_200ms!)
+            // Logical command #3 after 600ms -> MUST be delayed until 15_000ms window rolls!
             advanceTimeBy(600L)
             controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 3_000L, true)
             runCurrent()
@@ -948,9 +973,891 @@ class WatchPartyCommandQueueHardeningTest {
         }
     }
 
+    // =========================================================================
+    // FINAL ANDROID SOURCE CODE CORRECTIONS — 11 REAL-MECHANISM REGRESSION TESTS
+    // =========================================================================
+
+    // -------------------------------------------------------------------------
+    // 15. HTTP 401 retry MUST wait at least 550 ms before 2nd real HTTP attempt
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun auth401Retry_waitsMinimum550msBeforeSecondRealHttpAttempt() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val wireTimestamps = mutableListOf<Long>()
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            gateway.customTrackedExecutor = { cmd, awaitPermit ->
+                WatchPartyApiClient.executeAuthenticatedPost(
+                    endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
+                    getAuthToken = { force -> if (force) "fresh_tok" else "stale_tok" },
+                    getAppCheckToken = { "valid_ac" },
+                    executeHttp = { idToken, _ ->
+                        wireTimestamps += testScheduler.currentTime
+                        if (idToken == "stale_tok") {
+                            WatchPartyHttpResponse(401, """{"error":"INVALID_AUTH_TOKEN"}""")
+                        } else {
+                            WatchPartyHttpResponse(
+                                200,
+                                """{"roomId":"${cmd.roomId}","commandSequence":2,"serverTimestamp":2000}"""
+                            )
+                        }
+                    },
+                    parseSuccess = { PlaybackCommandResponse(cmd.roomId, 2L, 2_000L, httpAttempts = 2) },
+                    awaitHttpPermit = awaitPermit
+                )
+            }
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            controller.createRoom(makeDescriptor("movie_a", "Movie A"))
+            advanceUntilIdle()
+
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 10_000L, true)
+            runCurrent()
+            // Initial attempt ran at t=0; 401 retry MUST still be waiting for 550ms permit!
+            assertEquals(1, wireTimestamps.size)
+
+            advanceTimeBy(549L)
+            runCurrent()
+            assertEquals(1, wireTimestamps.size)
+
+            advanceTimeBy(1L)
+            advanceUntilIdle()
+            assertEquals(2, wireTimestamps.size)
+            assertTrue(
+                "401 retry must wait >= 550ms (actual delta=${wireTimestamps[1] - wireTimestamps[0]}ms)",
+                wireTimestamps[1] - wireTimestamps[0] >= WatchPartyConfig.MIN_HTTP_PLAYBACK_COMMAND_INTERVAL_MS
+            )
+            assertEquals(2L, controller.uiState.value.lastAppliedCommandSequence)
+            assertNull(controller.uiState.value.error)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 16. With 27 requests already sent, initial + 401 retry NEVER exceeds 28 / 15s
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun twentySevenPriorRequests_initialPlus401RetryNeverExceeds28In15SecondWindow() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val rateLimiter = WatchPartyHostCommandRateLimiter(
+                minIntervalMs = WatchPartyConfig.MIN_HTTP_PLAYBACK_COMMAND_INTERVAL_MS,
+                windowMs = WatchPartyConfig.PLAYBACK_COMMAND_RATE_WINDOW_MS,
+                maxRequestsPerWindow = WatchPartyConfig.MAX_HTTP_PLAYBACK_COMMANDS_PER_15SEC
+            )
+            val wireTimestamps = mutableListOf<Long>()
+            // Pre-populate 27 wire attempts within [1_000ms .. 14_000ms] (all inside active 15s window)
+            val roomId = "room_27cap"
+            rateLimiter.bindRoom(roomId)
+            for (i in 0 until 27) {
+                val ts = 1_000L + (i * 500L) // last = 14_000ms
+                rateLimiter.recordHttpAttempt(ts)
+                wireTimestamps += ts
+            }
+            // Advance virtual clock to 14_550ms (550ms after 27th attempt, still 1_450ms before 1st expires at 16_000ms)
+            advanceTimeBy(14_550L)
+
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            gateway.roomId = roomId
+            gateway.customTrackedExecutor = { cmd, awaitPermit ->
+                WatchPartyApiClient.executeAuthenticatedPost(
+                    endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
+                    getAuthToken = { "valid_auth" },
+                    getAppCheckToken = { force -> if (force) "fresh_ac" else "stale_ac" },
+                    executeHttp = { _, appCheckToken ->
+                        wireTimestamps += testScheduler.currentTime
+                        if (appCheckToken == "stale_ac") {
+                            WatchPartyHttpResponse(401, """{"error":"INVALID_APP_CHECK_TOKEN"}""")
+                        } else {
+                            WatchPartyHttpResponse(
+                                200,
+                                """{"roomId":"${cmd.roomId}","commandSequence":28,"serverTimestamp":16000}"""
+                            )
+                        }
+                    },
+                    parseSuccess = { PlaybackCommandResponse(cmd.roomId, 28L, 16_000L, httpAttempts = 2) },
+                    awaitHttpPermit = awaitPermit
+                )
+            }
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime },
+                commandRateLimiter = rateLimiter
+            )
+            controller.createRoom(makeDescriptor("movie_a", "Movie A"))
+            advanceUntilIdle()
+
+            // Logical command #28 -> 1st wire attempt takes slot #28 at t=14_550ms and gets 401
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.SEEK, 28_000L, true)
+            runCurrent()
+            assertEquals(28, wireTimestamps.size)
+            assertEquals(14_550L, wireTimestamps.last())
+
+            // Even after 550ms (at t=15_100ms), retry MUST stay blocked by 28/15s sliding window cap until t=16_000ms!
+            advanceTimeBy(1_449L) // t=15_999ms
+            runCurrent()
+            assertEquals(28, wireTimestamps.size)
+
+            // At t=16_000ms (15_000ms after oldest attempt at t=1_000ms), retry is permitted!
+            advanceTimeBy(1L)
+            advanceUntilIdle()
+            assertEquals(29, wireTimestamps.size)
+            assertEquals(16_000L, wireTimestamps.last())
+
+            // Strictly verify NO 15-second sliding window ever contains > 28 real wire HTTP attempts!
+            for (i in wireTimestamps.indices) {
+                val start = wireTimestamps[i]
+                val countInWindow = wireTimestamps.count { ts -> ts >= start && ts < start + 15_000L }
+                assertTrue(
+                    "Window starting at $start exceeded 28 requests (count=$countInWindow)",
+                    countInWindow <= 28
+                )
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 17. Room switch during rate-limit wait aborts old command without HTTP or fake attempt
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun roomSwitchDuringRateLimitWait_abortsWaitingCommandWithoutSendingHttpOrFakeAttempt() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val httpSentRooms = mutableListOf<String>()
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            gateway.roomId = "room_A"
+            gateway.customTrackedExecutor = { cmd, awaitPermit ->
+                WatchPartyApiClient.executeAuthenticatedPost(
+                    endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
+                    getAuthToken = { "tok" },
+                    getAppCheckToken = { "ac" },
+                    executeHttp = { _, _ ->
+                        httpSentRooms += cmd.roomId
+                        WatchPartyHttpResponse(
+                            200,
+                            """{"roomId":"${cmd.roomId}","commandSequence":2,"serverTimestamp":2000}"""
+                        )
+                    },
+                    parseSuccess = { PlaybackCommandResponse(cmd.roomId, 2L, 2_000L) },
+                    awaitHttpPermit = awaitPermit
+                )
+            }
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val desc = makeDescriptor("movie_a", "Movie A")
+            controller.createRoom(desc)
+            advanceUntilIdle()
+
+            // Send #1 in room_A (succeeds at t=0)
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 5_000L, true)
+            runCurrent()
+            assertEquals(listOf("room_A"), httpSentRooms)
+
+            // Queue #2 in room_A -> suspended in 550ms rate-limit wait
+            advanceTimeBy(100L)
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PAUSE, 9_000L, false)
+            runCurrent()
+            assertEquals(1, httpSentRooms.size)
+
+            // Switch to room_B mid-wait (t=200ms < 550ms)
+            advanceTimeBy(100L)
+            gateway.roomId = "room_B"
+            gateway.roomCode = "BBBBBB"
+            controller.createRoom(desc)
+            advanceUntilIdle()
+
+            // Waiting room_A command MUST NOT send HTTP and MUST NOT record a fake attempt in room_B!
+            assertEquals(listOf("room_A"), httpSentRooms)
+            assertEquals("room_B", controller.uiState.value.activeRoomId)
+            assertFalse(controller.hasPendingHostCommand())
+            assertEquals(0, controller.recentHostHttpAttemptCount())
+
+            // Sending first command in room_B works immediately without false penalty
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 1_000L, true)
+            runCurrent()
+            assertEquals(listOf("room_A", "room_B"), httpSentRooms)
+            assertEquals(1, controller.recentHostHttpAttemptCount())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 18. Coroutine cancellation during token refresh aborts retry cleanly
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun coroutineCancelDuringTokenRefresh_abortsRetryWithoutHttpCallOrFalseNetworkError() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val tokenRefreshStarted = CompletableDeferred<Unit>()
+            val tokenRefreshHold = CompletableDeferred<String?>()
+            var httpCalls = 0
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            gateway.customTrackedExecutor = { cmd, awaitPermit ->
+                WatchPartyApiClient.executeAuthenticatedPost(
+                    endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
+                    getAuthToken = { force ->
+                        if (!force) {
+                            "stale_tok"
+                        } else {
+                            tokenRefreshStarted.complete(Unit)
+                            tokenRefreshHold.await()
+                        }
+                    },
+                    getAppCheckToken = { "valid_ac" },
+                    executeHttp = { _, _ ->
+                        httpCalls += 1
+                        WatchPartyHttpResponse(401, """{"error":"INVALID_AUTH_TOKEN"}""")
+                    },
+                    parseSuccess = { PlaybackCommandResponse(cmd.roomId, 2L, 2_000L) },
+                    awaitHttpPermit = awaitPermit
+                )
+            }
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            controller.createRoom(makeDescriptor("movie_a", "Movie A"))
+            advanceUntilIdle()
+
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 10_000L, true)
+            runCurrent()
+            assertTrue(tokenRefreshStarted.isCompleted)
+            assertEquals(1, httpCalls)
+            assertEquals(1, controller.recentHostHttpAttemptCount())
+
+            // Cancel mid-token-refresh by leaving room
+            controller.leaveRoom()
+            advanceUntilIdle()
+
+            // No 2nd HTTP attempt, no fake budget deduction, no false NetworkUnavailable!
+            assertEquals(1, httpCalls)
+            assertEquals(1, controller.recentHostHttpAttemptCount())
+            assertFalse(controller.isHostCommandWorkerActive())
+            assertNull(controller.uiState.value.error)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 19. Fast content switch: B CONTENT_CHANGE in-flight -> C CONTENT_CHANGE -> C PAUSE
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun fastContentSwitch_bInFlightThenCPendingThenCPause_preservesCAndPausedState() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val contentA = makeDescriptor("ch_a", "Channel A")
+            val contentB = makeDescriptor("ch_b", "Channel B")
+            val contentC = makeDescriptor("ch_c", "Channel C")
+            controller.createRoom(contentA)
+            advanceUntilIdle()
+
+            val bGate = CompletableDeferred<Result<PlaybackCommandResponse>>()
+            gateway.nextGates.addLast(bGate)
+
+            // 1) B CONTENT_CHANGE is in-flight
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = 0L,
+                isPlaying = true,
+                content = contentB,
+                sourceContentId = contentB.contentId
+            )
+            runCurrent()
+            assertEquals(1, gateway.dispatchedCommands.size)
+            assertEquals(contentB.contentId, controller.inFlightHostCommandSnapshot()?.content?.contentId)
+
+            // 2) While B is in-flight, host switches to C
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = 0L,
+                isPlaying = true,
+                content = contentC,
+                sourceContentId = contentC.contentId
+            )
+            // 3) Host pauses on C before B's HTTP returns -> MUST merge into pending C, NOT be rejected against B!
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.PAUSE,
+                playbackPositionMs = 12_000L,
+                isPlaying = false,
+                sourceContentId = contentC.contentId
+            )
+
+            val pending = controller.pendingHostCommandSnapshot()
+            assertNotNull(pending)
+            assertEquals(WatchPartyPlaybackAction.CONTENT_CHANGE, pending!!.action)
+            assertEquals(contentC.contentId, pending.content?.contentId)
+            assertEquals(12_000L, pending.playbackPositionMs)
+            assertFalse(pending.isPlaying)
+
+            // Release B -> merged C (paused at 12_000ms) dispatches next in strict single-flight order
+            bGate.complete(Result.success(PlaybackCommandResponse(gateway.roomId, 2L, 1_000L)))
+            advanceUntilIdle()
+
+            assertEquals(2, gateway.dispatchedCommands.size)
+            val sentC = gateway.dispatchedCommands[1]
+            assertEquals(WatchPartyPlaybackAction.CONTENT_CHANGE, sentC.action)
+            assertEquals(contentC.contentId, sentC.content?.contentId)
+            assertEquals(12_000L, sentC.playbackPositionMs)
+            assertFalse(sentC.isPlaying)
+            assertEquals(1, controller.maxObservedConcurrentHostCommands())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 20. Fast content switch: B CONTENT_CHANGE in-flight -> C CONTENT_CHANGE -> C SEEK
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun fastContentSwitch_bInFlightThenCPendingThenCSeek_preservesCAndSeekPosition() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val contentA = makeDescriptor("ch_a", "Channel A")
+            val contentB = makeDescriptor("ch_b", "Channel B")
+            val contentC = makeDescriptor("ch_c", "Channel C")
+            controller.createRoom(contentA)
+            advanceUntilIdle()
+
+            val bGate = CompletableDeferred<Result<PlaybackCommandResponse>>()
+            gateway.nextGates.addLast(bGate)
+
+            // 1) B CONTENT_CHANGE is in-flight
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = 0L,
+                isPlaying = true,
+                content = contentB,
+                sourceContentId = contentB.contentId
+            )
+            runCurrent()
+
+            // 2) C CONTENT_CHANGE queued while B is in-flight
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = 0L,
+                isPlaying = true,
+                content = contentC,
+                sourceContentId = contentC.contentId
+            )
+            // 3) C SEEK(45_000ms) -> MUST merge with pending C!
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.SEEK,
+                playbackPositionMs = 45_000L,
+                isPlaying = true,
+                sourceContentId = contentC.contentId
+            )
+
+            val pending = controller.pendingHostCommandSnapshot()
+            assertNotNull(pending)
+            assertEquals(WatchPartyPlaybackAction.CONTENT_CHANGE, pending!!.action)
+            assertEquals(contentC.contentId, pending.content?.contentId)
+            assertEquals(45_000L, pending.playbackPositionMs)
+            assertTrue(pending.isPlaying)
+
+            bGate.complete(Result.success(PlaybackCommandResponse(gateway.roomId, 2L, 1_000L)))
+            advanceUntilIdle()
+
+            assertEquals(2, gateway.dispatchedCommands.size)
+            val sentC = gateway.dispatchedCommands[1]
+            assertEquals(WatchPartyPlaybackAction.CONTENT_CHANGE, sentC.action)
+            assertEquals(contentC.contentId, sentC.content?.contentId)
+            assertEquals(45_000L, sentC.playbackPositionMs)
+            assertTrue(sentC.isPlaying)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 21. Stale B command MUST NEVER apply to pending C content
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun fastContentSwitch_staleBCommandsAreRejectedAndNeverMutatePendingCContent() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val contentA = makeDescriptor("ch_a", "Channel A")
+            val contentB = makeDescriptor("ch_b", "Channel B")
+            val contentC = makeDescriptor("ch_c", "Channel C")
+            controller.createRoom(contentA)
+            advanceUntilIdle()
+
+            val bGate = CompletableDeferred<Result<PlaybackCommandResponse>>()
+            gateway.nextGates.addLast(bGate)
+
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = 0L,
+                isPlaying = true,
+                content = contentB,
+                sourceContentId = contentB.contentId
+            )
+            runCurrent()
+
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = 5_000L,
+                isPlaying = true,
+                content = contentC,
+                sourceContentId = contentC.contentId
+            )
+
+            // Delayed stale SEEK and PAUSE from old content B -> MUST be ignored!
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.SEEK,
+                playbackPositionMs = 99_000L,
+                isPlaying = true,
+                sourceContentId = contentB.contentId
+            )
+            controller.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.PAUSE,
+                playbackPositionMs = 99_500L,
+                isPlaying = false,
+                sourceContentId = contentB.contentId
+            )
+
+            val pending = controller.pendingHostCommandSnapshot()
+            assertNotNull(pending)
+            assertEquals(contentC.contentId, pending!!.content?.contentId)
+            assertEquals(5_000L, pending.playbackPositionMs)
+            assertTrue(pending.isPlaying)
+
+            bGate.complete(Result.success(PlaybackCommandResponse(gateway.roomId, 2L, 1_000L)))
+            advanceUntilIdle()
+
+            val sentC = gateway.dispatchedCommands[1]
+            assertEquals(contentC.contentId, sentC.content?.contentId)
+            assertEquals(5_000L, sentC.playbackPositionMs)
+            assertTrue(sentC.isPlaying)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 22. Coroutine cancellation invokes real OkHttp Call.cancel() & preserves CancellationException
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun coroutineCancellation_invokesOkHttpCallCancelAndDoesNotMapToNetworkError() = runTest {
+        val fakeCall = TrackableOkHttpCall()
+        var caughtCancellation = false
+        var returnedResult: Result<String>? = null
+
+        val job = launch {
+            try {
+                returnedResult = WatchPartyApiClient.executeAuthenticatedPost(
+                    endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
+                    getAuthToken = { "valid_auth" },
+                    getAppCheckToken = { "valid_ac" },
+                    executeHttp = { _, _ -> WatchPartyApiClient.executeCancellableCall(fakeCall) },
+                    parseSuccess = { it }
+                )
+            } catch (_: CancellationException) {
+                caughtCancellation = true
+            }
+        }
+
+        runCurrent()
+        assertTrue("Call should be enqueued before cancel", fakeCall.enqueued.get())
+        assertFalse(fakeCall.isCanceled())
+
+        job.cancel()
+        advanceUntilIdle()
+
+        assertTrue("OkHttp Call.cancel() MUST be called on coroutine cancellation", fakeCall.isCanceled())
+        assertEquals(1, fakeCall.cancelCount.get())
+        assertTrue("CancellationException MUST propagate instead of mapping to NetworkUnavailable", caughtCancellation)
+        assertNull(returnedResult)
+    }
+
+    // -------------------------------------------------------------------------
+    // 23. Old worker unwinding never corrupts new worker state & blocks same-room parallelism
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun oldWorkerTeardown_neverCorruptsNewWorkerStateAndBlocksSameRoomParallelDispatch() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            // Part A: Room A old worker finishes NonCancellable teardown AFTER Room B worker is in-flight
+            val oldRoomTeardownRelease = CompletableDeferred<Unit>()
+            val newRoomGate = CompletableDeferred<Result<PlaybackCommandResponse>>()
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("host_1", "Host", "h@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            gateway.roomId = "room_A"
+            gateway.customTrackedExecutor = { cmd, awaitPermit ->
+                if (!awaitPermit()) throw CancellationException("aborted")
+                if (cmd.roomId == "room_A") {
+                    try {
+                        CompletableDeferred<Unit>().await()
+                        Result.success(PlaybackCommandResponse("room_A", 2L, 1_000L))
+                    } finally {
+                        withContext(NonCancellable) {
+                            oldRoomTeardownRelease.await()
+                        }
+                    }
+                } else {
+                    newRoomGate.await()
+                }
+            }
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val desc = makeDescriptor("movie_a", "Movie A")
+            controller.createRoom(desc)
+            advanceUntilIdle()
+
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 1_000L, true)
+            runCurrent()
+            assertEquals(1, controller.inFlightHostCommandCount())
+
+            // Switch to room_B -> cancels room_A worker, which stays suspended in teardown
+            gateway.roomId = "room_B"
+            gateway.roomCode = "BBBBBB"
+            controller.createRoom(desc)
+            advanceUntilIdle()
+
+            // Start room_B command -> room_B worker is now in-flight
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PAUSE, 2_000L, false)
+            runCurrent()
+            assertEquals(1, controller.inFlightHostCommandCount())
+            assertEquals("room_B", controller.inFlightHostCommandSnapshot()?.roomId)
+            assertTrue(controller.isHostCommandWorkerActive())
+
+            // Now let old room_A worker finish its finally block -> MUST NOT wipe room_B's inFlightCommand or counter!
+            oldRoomTeardownRelease.complete(Unit)
+            runCurrent()
+            assertEquals(1, controller.inFlightHostCommandCount())
+            assertEquals("room_B", controller.inFlightHostCommandSnapshot()?.roomId)
+            assertTrue(controller.isHostCommandWorkerActive())
+
+            newRoomGate.complete(Result.success(PlaybackCommandResponse("room_B", 3L, 3_000L)))
+            advanceUntilIdle()
+            assertEquals(0, controller.inFlightHostCommandCount())
+            assertEquals(3L, controller.uiState.value.lastAppliedCommandSequence)
+
+            // Part B: Same room cancel + re-enqueue MUST wait for old HTTP call termination (no same-room parallelism)
+            val sameRoomRelease1 = CompletableDeferred<Unit>()
+            var call2Started = false
+            var sameRoomCallNumber = 0
+            gateway.roomId = "room_same"
+            gateway.roomCode = "SAMES1"
+            gateway.customTrackedExecutor = { cmd, awaitPermit ->
+                if (!awaitPermit()) throw CancellationException("aborted")
+                val num = ++sameRoomCallNumber
+                if (num == 1) {
+                    try {
+                        CompletableDeferred<Unit>().await()
+                        Result.success(PlaybackCommandResponse(cmd.roomId, 2L, 1_000L))
+                    } finally {
+                        withContext(NonCancellable) {
+                            sameRoomRelease1.await()
+                        }
+                    }
+                } else {
+                    call2Started = true
+                    Result.success(PlaybackCommandResponse(cmd.roomId, 3L, 2_000L))
+                }
+            }
+            controller.createRoom(desc)
+            advanceUntilIdle()
+
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.PLAY, 5_000L, true)
+            runCurrent()
+            assertEquals(1, sameRoomCallNumber)
+
+            // Transient Premium dip triggers clear() cancelling call #1, then immediately renewed & new command sent on SAME room
+            controller.syncVerifiedPremiumStatus(false)
+            controller.syncVerifiedPremiumStatus(true)
+            advanceTimeBy(600L)
+            controller.sendHostPlaybackCommand(WatchPartyPlaybackAction.SEEK, 15_000L, true)
+            runCurrent()
+
+            // Call #2 MUST wait until call #1 finishes teardown!
+            assertFalse("Same-room call #2 must NOT start in parallel while call #1 is still terminating", call2Started)
+
+            sameRoomRelease1.complete(Unit)
+            advanceUntilIdle()
+
+            assertTrue("Call #2 must run sequentially right after call #1 finishes terminating", call2Started)
+            assertEquals(1, controller.maxObservedConcurrentHostCommandsForRoom("room_same"))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 24. HTTP Response / ResponseBody resources are ALWAYS closed on cancellation
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun httpResponseResources_areAlwaysClosedWhenCoroutineIsCancelled() = runTest {
+        // Subcase A: Cancelled right before onResponse delivers a real OkHttp Response
+        val closedFlagA = AtomicBoolean(false)
+        val callA = TrackableOkHttpCall()
+        val jobA = launch {
+            try {
+                WatchPartyApiClient.executeCancellableCall(callA)
+            } catch (_: CancellationException) {
+                // expected
+            }
+        }
+        runCurrent()
+        jobA.cancel()
+        runCurrent()
+        // Simulate OkHttp background thread delivering late onResponse after cancellation
+        callA.capturedCallback?.onResponse(callA, buildTrackedOkHttpResponse("""{"ok":true}""", closedFlagA))
+        advanceUntilIdle()
+        assertTrue("OkHttp ResponseBody MUST be closed when onResponse runs after cancellation", closedFlagA.get())
+
+        // Subcase B: Cancelled mid-body-read (throws IOException while reading body)
+        val closedFlagB = AtomicBoolean(false)
+        val callB = TrackableOkHttpCall()
+        var caughtCancelB = false
+        val jobB = launch {
+            try {
+                WatchPartyApiClient.executeCancellableCall(callB)
+            } catch (_: CancellationException) {
+                caughtCancelB = true
+            }
+        }
+        runCurrent()
+        val throwingResponse = buildTrackedOkHttpResponse(
+            bodyText = """{"ok":true}""",
+            closedFlag = closedFlagB,
+            onBeforeRead = {
+                callB.cancel()
+                throw IOException("socket closed on cancel")
+            }
+        )
+        callB.capturedCallback?.onResponse(callB, throwingResponse)
+        advanceUntilIdle()
+
+        assertTrue("OkHttp ResponseBody MUST be closed on mid-read cancellation IOException", closedFlagB.get())
+        assertTrue("Mid-read cancellation must surface as CancellationException", caughtCancelB)
+    }
+
+    // -------------------------------------------------------------------------
+    // 25. Watch Party inactive: normal player controls remain unaffected by permit gate or queue
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun watchPartyInactive_normalPlayerControlsUnaffectedByPermitGateOrQueue() = runTest {
+        val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            var permitGateChecks = 0
+            val gateway = QueueTestGateway(
+                initialUser = WatchPartyAuthUser("user_1", "User", "u@x.dev"),
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            gateway.customTrackedExecutor = { _, awaitPermit ->
+                permitGateChecks += 1
+                awaitPermit()
+                Result.success(PlaybackCommandResponse("none", 0L, 0L))
+            }
+            val controller = WatchPartySessionController(
+                gateway = gateway,
+                scope = scope,
+                logWarn = {},
+                logError = { _, _ -> },
+                monotonicClockMs = { testScheduler.currentTime }
+            )
+            val target = SimpleFakeTarget()
+            val coordinator = WatchPartyPlayerCoordinator(
+                scope = scope,
+                stateProvider = { controller.uiState.value },
+                localChannelsProvider = { emptyList() },
+                onSendHostCommand = { cmd ->
+                    controller.sendHostPlaybackCommand(
+                        action = cmd.action,
+                        playbackPositionMs = cmd.playbackPositionMs,
+                        isPlaying = cmd.isPlaying,
+                        playbackSpeed = cmd.playbackSpeed,
+                        liveOffsetMs = cmd.liveOffsetMs,
+                        content = cmd.content,
+                        sourceContentId = cmd.sourceContentId
+                    )
+                },
+                onEvaluateTelemetry = { t, now -> controller.evaluatePlayerTelemetry(t, now) },
+                onConsumeDecision = { seq -> controller.consumeSyncDecision(seq) },
+                onOpenLocalChannel = { _, _, _ -> },
+                onReportContentUnavailable = {},
+                onReportAmbiguousContent = {},
+                onReportGuestControlBlocked = {}
+            )
+            coordinator.attachPlayerTarget(target)
+
+            target.seekTo(12_000L)
+            coordinator.onHostPlayerAction(WatchPartyPlaybackAction.SEEK, overridePositionMs = 12_000L)
+            target.pause()
+            coordinator.onHostPlayerAction(WatchPartyPlaybackAction.PAUSE, overrideIsPlaying = false)
+            coordinator.onHostChannelChanged(
+                Channel(
+                    id = 101L,
+                    playlistId = 1L,
+                    name = "Local Movie",
+                    streamUrl = "https://example.invalid/local.mp4",
+                    category = "Film"
+                )
+            )
+            target.play()
+            coordinator.onHostPlayerAction(WatchPartyPlaybackAction.PLAY, overrideIsPlaying = true)
+            advanceUntilIdle()
+
+            assertEquals(0, permitGateChecks)
+            assertEquals(0, controller.recentHostHttpAttemptCount())
+            assertFalse(controller.hasPendingHostCommand())
+            assertFalse(controller.isHostCommandWorkerActive())
+            assertEquals(12_000L, target.positionMs)
+            assertTrue(target.isPlaying)
+        } finally {
+            scope.cancel()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers & Test Doubles
     // -------------------------------------------------------------------------
+
+    private class TrackableOkHttpCall : Call {
+        val enqueued = AtomicBoolean(false)
+        val canceled = AtomicBoolean(false)
+        val cancelCount = AtomicInteger(0)
+        @Volatile
+        var capturedCallback: Callback? = null
+
+        private val dummyRequest = Request.Builder()
+            .url("https://us-central1-gen-lang-client-0649889808.cloudfunctions.net/sendPlaybackCommand")
+            .build()
+
+        override fun request(): Request = dummyRequest
+        override fun execute(): Response = throw UnsupportedOperationException("Blocking execute() must not be called")
+        override fun enqueue(responseCallback: Callback) {
+            enqueued.set(true)
+            capturedCallback = responseCallback
+        }
+        override fun cancel() {
+            canceled.set(true)
+            cancelCount.incrementAndGet()
+        }
+        override fun isExecuted(): Boolean = enqueued.get()
+        override fun isCanceled(): Boolean = canceled.get()
+        override fun timeout(): Timeout = Timeout.NONE
+        override fun clone(): Call = TrackableOkHttpCall()
+    }
+
+    private fun buildTrackedOkHttpResponse(
+        bodyText: String,
+        closedFlag: AtomicBoolean,
+        onBeforeRead: (() -> Unit)? = null
+    ): Response {
+        val rawBuffer = Buffer().writeUtf8(bodyText)
+        val trackedSource = object : ForwardingSource(rawBuffer) {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                onBeforeRead?.invoke()
+                return super.read(sink, byteCount)
+            }
+
+            override fun close() {
+                closedFlag.set(true)
+                super.close()
+            }
+        }
+        val body = object : ResponseBody() {
+            override fun contentType(): MediaType = "application/json; charset=utf-8".toMediaType()
+            override fun contentLength(): Long = -1L
+            override fun source(): BufferedSource = trackedSource.buffer()
+        }
+        return Response.Builder()
+            .request(
+                Request.Builder()
+                    .url("https://us-central1-gen-lang-client-0649889808.cloudfunctions.net/sendPlaybackCommand")
+                    .build()
+            )
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(body)
+            .build()
+    }
 
     private fun makeDescriptor(id: String, title: String): WatchPartyContentDescriptor =
         WatchPartyContentDescriptor(
@@ -990,6 +1897,12 @@ class WatchPartyCommandQueueHardeningTest {
         var commandSeq: Long = 1L
         var simulatedHttpAttemptsPerCall: Int = 1
         var alwaysFailWith: WatchPartyError? = null
+        var customTrackedExecutor: (
+            suspend (
+                cmd: WatchPartyPendingHostCommand,
+                awaitHttpPermit: suspend () -> Boolean
+            ) -> Result<PlaybackCommandResponse>
+        )? = null
 
         val nextGates = ArrayDeque<CompletableDeferred<Result<PlaybackCommandResponse>>>()
         val queuedResults = ArrayDeque<Result<PlaybackCommandResponse>>()
@@ -1068,7 +1981,7 @@ class WatchPartyCommandQueueHardeningTest {
                 playbackSpeed = playbackSpeed,
                 liveOffsetMs = liveOffsetMs,
                 content = content,
-                onHttpAttempt = {}
+                awaitHttpPermit = { true }
             )
         }
 
@@ -1080,9 +1993,9 @@ class WatchPartyCommandQueueHardeningTest {
             playbackSpeed: Float,
             liveOffsetMs: Long,
             content: WatchPartyContentDescriptor?,
-            onHttpAttempt: () -> Unit
+            awaitHttpPermit: suspend () -> Boolean
         ): Result<PlaybackCommandResponse> {
-            dispatchedCommands += WatchPartyPendingHostCommand(
+            val pendingCmd = WatchPartyPendingHostCommand(
                 roomId = roomId,
                 action = action,
                 playbackPositionMs = playbackPositionMs,
@@ -1091,10 +2004,17 @@ class WatchPartyCommandQueueHardeningTest {
                 liveOffsetMs = liveOffsetMs,
                 content = content
             )
-            repeat(simulatedHttpAttemptsPerCall.coerceAtLeast(1)) {
-                attemptTimestampsMonoMs += monotonicClockMs()
-                onHttpAttempt()
+            customTrackedExecutor?.let { custom ->
+                return custom(pendingCmd, awaitHttpPermit)
             }
+
+            repeat(simulatedHttpAttemptsPerCall.coerceAtLeast(1)) {
+                if (!awaitHttpPermit()) {
+                    throw CancellationException("Watch Party command aborted by permit gate")
+                }
+                attemptTimestampsMonoMs += monotonicClockMs()
+            }
+            dispatchedCommands += pendingCmd
 
             if (nextGates.isNotEmpty()) {
                 return nextGates.removeFirst().await()

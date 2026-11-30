@@ -5,6 +5,7 @@ import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -51,9 +52,12 @@ interface WatchPartyGateway {
         playbackSpeed: Float,
         liveOffsetMs: Long,
         content: WatchPartyContentDescriptor? = null,
-        onHttpAttempt: () -> Unit
+        awaitHttpPermit: suspend () -> Boolean
     ): Result<PlaybackCommandResponse> {
-        val result = sendPlaybackCommand(
+        if (!awaitHttpPermit()) {
+            throw CancellationException("Watch Party command aborted before HTTP dispatch")
+        }
+        return sendPlaybackCommand(
             roomId = roomId,
             action = action,
             playbackPositionMs = playbackPositionMs,
@@ -62,9 +66,6 @@ interface WatchPartyGateway {
             liveOffsetMs = liveOffsetMs,
             content = content
         )
-        val attempts = result.getOrNull()?.httpAttempts?.coerceAtLeast(1) ?: 1
-        repeat(attempts) { onHttpAttempt() }
-        return result
     }
     suspend fun sendMessage(roomId: String, rawText: String): Result<SendMessageResponse>
     fun observeRoom(uid: String, roomId: String): Flow<WatchPartyRoom?>
@@ -232,7 +233,7 @@ class WatchPartyRepository(
             playbackSpeed = playbackSpeed,
             liveOffsetMs = liveOffsetMs,
             content = content,
-            onHttpAttempt = {}
+            awaitHttpPermit = { true }
         )
     }
 
@@ -244,7 +245,7 @@ class WatchPartyRepository(
         playbackSpeed: Float,
         liveOffsetMs: Long,
         content: WatchPartyContentDescriptor?,
-        onHttpAttempt: () -> Unit
+        awaitHttpPermit: suspend () -> Boolean
     ): Result<PlaybackCommandResponse> {
         currentSignedInUser() ?: return Result.failure(WatchPartyError.NotSignedIn)
         if (!isRealtimeDatabaseConfigured()) {
@@ -258,7 +259,7 @@ class WatchPartyRepository(
             playbackSpeed = playbackSpeed,
             liveOffsetMs = liveOffsetMs,
             content = content,
-            onHttpAttempt = onHttpAttempt
+            awaitHttpPermit = awaitHttpPermit
         )
     }
 

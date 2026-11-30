@@ -115,7 +115,7 @@ class WatchPartySessionController(
                 !s.isRoomClosing &&
                 !s.hostPremiumExpired
         },
-        executeCommand = { cmd, onHttpAttempt ->
+        executeCommand = { cmd, awaitHttpPermit ->
             gateway.sendPlaybackCommandTracked(
                 roomId = cmd.roomId,
                 action = cmd.action,
@@ -124,7 +124,7 @@ class WatchPartySessionController(
                 playbackSpeed = cmd.playbackSpeed,
                 liveOffsetMs = cmd.liveOffsetMs,
                 content = cmd.content,
-                onHttpAttempt = onHttpAttempt
+                awaitHttpPermit = awaitHttpPermit
             )
         },
         onCommandBeforeExecute = { cmd ->
@@ -185,6 +185,8 @@ class WatchPartySessionController(
 
     fun inFlightHostCommandCount(): Int = hostCommandQueue.inFlightCount()
 
+    fun inFlightHostCommandSnapshot(): WatchPartyPendingHostCommand? = hostCommandQueue.inFlightCommandSnapshot()
+
     fun hasPendingHostCommand(): Boolean = hostCommandQueue.hasPending()
 
     fun pendingHostCommandSnapshot(): WatchPartyPendingHostCommand? = hostCommandQueue.pendingSnapshot()
@@ -192,6 +194,9 @@ class WatchPartySessionController(
     fun isHostCommandWorkerActive(): Boolean = hostCommandQueue.isWorkerActive()
 
     fun maxObservedConcurrentHostCommands(): Int = hostCommandQueue.maxObservedConcurrentInFlight()
+
+    fun maxObservedConcurrentHostCommandsForRoom(roomId: String): Int =
+        hostCommandQueue.maxObservedConcurrentForRoom(roomId)
 
     fun recentHostHttpAttemptCount(): Int = hostCommandQueue.recentHttpAttemptCount()
 
@@ -220,6 +225,7 @@ class WatchPartySessionController(
                         return@onSuccess
                     }
                     hostCommandQueue.clear()
+                    hostCommandQueue.bindRoom(response.roomId)
                     uncertainCommand = null
                     uncertainSeqBefore = 0L
                     isExitingRoom = false
@@ -276,6 +282,7 @@ class WatchPartySessionController(
                         return@onSuccess
                     }
                     hostCommandQueue.clear()
+                    hostCommandQueue.bindRoom(response.roomId)
                     uncertainCommand = null
                     uncertainSeqBefore = 0L
                     isExitingRoom = false
