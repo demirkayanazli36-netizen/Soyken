@@ -920,6 +920,25 @@ class WatchPartyUnitTest {
         }
     }
 
+    @Test
+    fun watchPartyRoomStatusClosingAndUnknownAreFailClosed() {
+        assertEquals(WatchPartyRoomStatus.ACTIVE, WatchPartyRoomStatus.fromWire("ACTIVE"))
+        assertEquals(WatchPartyRoomStatus.CLOSING, WatchPartyRoomStatus.fromWire("CLOSING"))
+        assertEquals(WatchPartyRoomStatus.CLOSED, WatchPartyRoomStatus.fromWire("CLOSED"))
+        assertEquals(WatchPartyRoomStatus.CLOSED, WatchPartyRoomStatus.fromWire(""))
+        assertEquals(WatchPartyRoomStatus.CLOSED, WatchPartyRoomStatus.fromWire(null))
+        assertEquals(WatchPartyRoomStatus.CLOSED, WatchPartyRoomStatus.fromWire("UNKNOWN"))
+
+        val closingRoom = WatchPartyRoom(
+            id = "room_closing",
+            roomCode = "AB23CD",
+            hostId = "host_1",
+            status = WatchPartyRoomStatus.CLOSING.wireValue
+        )
+        assertFalse(closingRoom.isActiveRoom)
+        assertEquals(WatchPartyRoomStatus.CLOSING, closingRoom.parsedStatus)
+    }
+
     private class SimulatedWatchPartyBackend {
         var roomId: String = "room_sim_1"
         var roomCode: String = "AB23CD"

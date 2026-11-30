@@ -23,11 +23,20 @@ const WATCH_PARTY_CONFIG = Object.freeze({
   COLLECTION_ROOMS: 'watch_party_rooms',
   COLLECTION_ROOM_CODES: 'watch_party_room_codes',
   COLLECTION_RATE_LIMITS: 'watch_party_rate_limits',
+  COLLECTION_CLEANUP_TASKS: 'watch_party_cleanup_tasks',
   SUBCOLLECTION_PARTICIPANTS: 'participants',
   SUBCOLLECTION_MESSAGES: 'messages',
   RTDB_ROOT: 'watch_party_rtdb',
   RTDB_ROOMS: 'rooms',
   SUBSCRIPTION_PRODUCT_ID: 'soyken_premium',
+  CLEANUP_SCHEDULE: 'every 5 minutes',
+  CLEANUP_BATCH_LIMIT: 20,
+  CLEANUP_MAX_BATCH_LIMIT: 25,
+  CLEANUP_MAX_ATTEMPTS: 12,
+  CLEANUP_LEASE_TTL_MS: 90 * 1000,
+  CLEANUP_INLINE_LEASE_TTL_MS: 30 * 1000,
+  CLEANUP_BASE_BACKOFF_MS: 30 * 1000,
+  CLEANUP_MAX_BACKOFF_MS: 60 * 60 * 1000,
 });
 
 const ALLOWED_CONTENT_TYPES = new Set(['LIVE_TV', 'VOD']);
@@ -47,6 +56,19 @@ const ENTITLED_SUBSCRIPTION_STATES = new Set([
 const FORBIDDEN_URL_REGEX = /https?:\/\/|rtsp:\/\/|rtmp:\/\//i;
 const SAFE_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 const VALID_ROOM_CODE_REGEX = /^[A-Z0-9]{6}$/;
+
+/**
+ * Computes capped exponential backoff in milliseconds for a failed cleanup task attempt.
+ * Attempt 1 -> 30s, Attempt 2 -> 60s, Attempt 3 -> 2m, ..., capped at 60m.
+ */
+function computeCleanupBackoffMs(attempts) {
+  const safeAttempts = Math.max(1, Math.floor(Number(attempts) || 1));
+  const multiplier = Math.pow(2, Math.min(safeAttempts - 1, 10));
+  return Math.min(
+    WATCH_PARTY_CONFIG.CLEANUP_BASE_BACKOFF_MS * multiplier,
+    WATCH_PARTY_CONFIG.CLEANUP_MAX_BACKOFF_MS,
+  );
+}
 
 function generateRoomCode() {
   const alphabet = WATCH_PARTY_CONFIG.ROOM_CODE_ALPHABET;
@@ -456,10 +478,15 @@ function createWatchPartyHandlers({
       return null;
     }
 
-    if (decodedToken?.firebase?.sign_in_provider === 'anonymous') {
+    const signInProvider =
+      typeof decodedToken?.firebase?.sign_in_provider === 'string'
+        ? decodedToken.firebase.sign_in_provider.trim()
+        : '';
+    if (!signInProvider || signInProvider === 'anonymous') {
       res.status(401).json({
         error: 'UNAUTHENTICATED',
-        message: 'Anonim oturumlar Birlikte İzle için kullanılamaz. Google hesabınızla giriş yapın.',
+        message:
+          'Anonim veya sağlayıcısı doğrulanmamış oturumlar Birlikte İzle için kullanılamaz. Google hesabınızla giriş yapın.',
       });
       return null;
     }
@@ -515,10 +542,276 @@ function createWatchPartyHandlers({
     const ref = db
       .collection(WATCH_PARTY_CONFIG.COLLECTION_RATE_LIMITS)
       .doc(`join_fail_${uid}`);
-    await ref.delete().catch(() => {});
+    try {
+      await ref.delete();
+    } catch (err) {
+      logger.warn('clearJoinFailures delete failed', {
+        uid,
+        message: err?.message || String(err),
+      });
+    }
   }
 
-  async function rollbackNewMemberFromFirestore(roomId, uid) {
+  function cleanupTaskRefForClose(roomId) {
+    return db
+      .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+      .doc(`close_${roomId}`);
+  }
+
+  function cleanupTaskRefForLeave(roomId, uid) {
+    return db
+      .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+      .doc(`leave_${roomId}_${uid}`);
+  }
+
+  async function recordCleanupTaskFailure(taskRef, err, context, extraFields = {}) {
+    const errMessage = err?.message || String(err);
+    const nowMs = clockMs();
+    const expectedLeaseOwner =
+      typeof extraFields.expectedLeaseOwner === 'string'
+        ? extraFields.expectedLeaseOwner
+        : null;
+    const sanitizedExtra = { ...extraFields };
+    delete sanitizedExtra.expectedLeaseOwner;
+
+    let movedToDeadLetter = false;
+    let finalAttempts = 1;
+
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(taskRef);
+        const existing = snap.exists ? snap.data() || {} : {};
+        if (
+          expectedLeaseOwner &&
+          snap.exists &&
+          existing.leaseOwner &&
+          existing.leaseOwner !== expectedLeaseOwner
+        ) {
+          // Another worker already holds a newer lease; never clobber it.
+          return;
+        }
+        const attempts = Math.max(
+          1,
+          Number(sanitizedExtra.attempts || existing.attempts || 1),
+        );
+        finalAttempts = attempts;
+        const exhausted = attempts >= WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS;
+        movedToDeadLetter = exhausted;
+
+        tx.set(
+          taskRef,
+          {
+            ...sanitizedExtra,
+            attempts,
+            status: exhausted ? 'DEAD_LETTER' : 'PENDING',
+            leaseOwner: null,
+            leaseExpiresAtMs: 0,
+            nextAttemptAtMs: exhausted ? null : nowMs + computeCleanupBackoffMs(attempts),
+            deadLetteredAtMs: exhausted ? nowMs : existing.deadLetteredAtMs || null,
+            lastError: errMessage.slice(0, 300),
+            lastAttemptAtMs: nowMs,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
+      });
+
+      if (movedToDeadLetter) {
+        logger.error('WatchParty cleanup task moved to DEAD_LETTER after max attempts', {
+          ...context,
+          taskPath: taskRef.path,
+          attempts: finalAttempts,
+          maxAttempts: WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS,
+          lastError: errMessage.slice(0, 300),
+        });
+      }
+    } catch (metaErr) {
+      logger.error('WatchParty cleanup task failure metadata write failed', {
+        ...context,
+        taskPath: taskRef.path,
+        originalError: errMessage,
+        metadataError: metaErr?.message || String(metaErr),
+      });
+    }
+
+    return { movedToDeadLetter, attempts: finalAttempts };
+  }
+
+  /**
+   * Atomically revokes ALL client RTDB access to a room and deletes the room node.
+   * Step 1: Atomic RTDB transaction flips `meta.status` to `CLOSING` and clears `members`,
+   *         immediately blocking client reads/writes and aborting concurrent join/playback txs.
+   * Step 2: Removes the room tree from RTDB.
+   * Throws on any RTDB failure — callers MUST NEVER report room closure complete if this throws.
+   */
+  async function revokeRoomRtdbAccess(rtdb, roomId) {
+    const roomRtdb = rtdbRoomRef(rtdb, roomId);
+    const closingTimestamp = clockMs();
+    await roomRtdb.transaction((current) => {
+      if (!current || typeof current !== 'object') {
+        return null;
+      }
+      const nextMeta =
+        current.meta && typeof current.meta === 'object' ? { ...current.meta } : {};
+      nextMeta.status = 'CLOSING';
+      nextMeta.closingAt = closingTimestamp;
+      return {
+        ...current,
+        meta: nextMeta,
+        members: null,
+      };
+    });
+    await roomRtdb.remove();
+  }
+
+  /**
+   * Finalizes a room from `CLOSING` -> `CLOSED` in Firestore ONLY AFTER RTDB access has been
+   * revoked and purged. Also guards room-code deletion with `roomId` ownership and clears the
+   * durable close cleanup task atomically.
+   */
+  async function finalizeRoomCloseInFirestore(roomId) {
+    const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
+    const closeTaskRef = cleanupTaskRefForClose(roomId);
+
+    await db.runTransaction(async (tx) => {
+      const [roomSnap, taskSnap] = await Promise.all([tx.get(roomRef), tx.get(closeTaskRef)]);
+      let codeRef = null;
+      let codeSnap = null;
+      if (roomSnap.exists && roomSnap.data()?.roomCode) {
+        codeRef = db
+          .collection(WATCH_PARTY_CONFIG.COLLECTION_ROOM_CODES)
+          .doc(roomSnap.data().roomCode);
+        codeSnap = await tx.get(codeRef);
+      }
+
+      if (roomSnap.exists) {
+        const roomData = roomSnap.data();
+        if (roomData.status === 'CLOSING' || roomData.status === 'CLOSED') {
+          tx.update(roomRef, {
+            status: 'CLOSED',
+            closedAt: roomData.closedAt || FieldValue.serverTimestamp(),
+            rtdbCleanupState: 'COMPLETED',
+            rtdbCleanupPending: {},
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
+
+      if (codeRef && codeSnap && codeSnap.exists && codeSnap.data()?.roomId === roomId) {
+        tx.delete(codeRef);
+      }
+
+      if (taskSnap.exists) {
+        tx.delete(closeTaskRef);
+      }
+    });
+  }
+
+  /**
+   * Atomically revokes a single member's RTDB access using a monotonic fencing token
+   * (`targetVersion`). If the member has already rejoined with a strictly higher
+   * `meta.memberVersions[uid] > targetVersion`, this stale revocation aborts without touching
+   * the newer membership. Otherwise it removes `members/{uid}`, `presence/{uid}`, and
+   * `connectionStatus/{uid}` and records `meta.revokedMemberVersions[uid] >= targetVersion`
+   * so delayed older joins can never resurrect the revoked membership.
+   */
+  async function revokeMemberRtdbAccess(rtdb, roomId, uid, targetVersion) {
+    const roomRtdb = rtdbRoomRef(rtdb, roomId);
+    const safeTargetVersion = Number.isFinite(Number(targetVersion)) ? Number(targetVersion) : 0;
+    let outcomeTag = 'REVOKED';
+
+    await roomRtdb.transaction((current) => {
+      if (!current || typeof current !== 'object') {
+        outcomeTag = 'ROOM_GONE';
+        return; // Abort without resurrecting deleted room
+      }
+
+      const currentMeta =
+        current.meta && typeof current.meta === 'object' ? { ...current.meta } : {};
+      const memberVersions =
+        currentMeta.memberVersions && typeof currentMeta.memberVersions === 'object'
+          ? { ...currentMeta.memberVersions }
+          : {};
+      const revokedMemberVersions =
+        currentMeta.revokedMemberVersions && typeof currentMeta.revokedMemberVersions === 'object'
+          ? { ...currentMeta.revokedMemberVersions }
+          : {};
+
+      const activeRtdbVersion = Number(memberVersions[uid] || 0);
+      if (activeRtdbVersion > safeTargetVersion) {
+        outcomeTag = 'STALE_SUPERSEDED';
+        return; // Abort: newer rejoin already superseded this leave
+      }
+
+      const nextMembers =
+        current.members && typeof current.members === 'object' ? { ...current.members } : {};
+      delete nextMembers[uid];
+
+      const nextPresence =
+        current.presence && typeof current.presence === 'object' ? { ...current.presence } : null;
+      if (nextPresence) delete nextPresence[uid];
+
+      const nextConn =
+        current.connectionStatus && typeof current.connectionStatus === 'object'
+          ? { ...current.connectionStatus }
+          : null;
+      if (nextConn) delete nextConn[uid];
+
+      revokedMemberVersions[uid] = Math.max(
+        Number(revokedMemberVersions[uid] || 0),
+        safeTargetVersion,
+      );
+      currentMeta.memberVersions = memberVersions;
+      currentMeta.revokedMemberVersions = revokedMemberVersions;
+
+      const nextRoom = {
+        ...current,
+        meta: currentMeta,
+        members: nextMembers,
+      };
+      if (nextPresence !== null) nextRoom.presence = nextPresence;
+      if (nextConn !== null) nextRoom.connectionStatus = nextConn;
+      outcomeTag = 'REVOKED';
+      return nextRoom;
+    });
+
+    return { outcome: outcomeTag };
+  }
+
+  /**
+   * Clears pending leave cleanup state in Firestore ONLY IF no newer leave version has superseded
+   * `targetVersion`.
+   */
+  async function finalizeMemberLeaveInFirestore(roomId, uid, targetVersion) {
+    const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
+    const leaveTaskRef = cleanupTaskRefForLeave(roomId, uid);
+    const safeTargetVersion = Number.isFinite(Number(targetVersion)) ? Number(targetVersion) : 0;
+
+    await db.runTransaction(async (tx) => {
+      const [roomSnap, taskSnap] = await Promise.all([tx.get(roomRef), tx.get(leaveTaskRef)]);
+      if (roomSnap.exists) {
+        const pending = { ...(roomSnap.data()?.rtdbCleanupPending || {}) };
+        const storedVal = pending[uid];
+        const storedVersion =
+          typeof storedVal === 'number' ? storedVal : storedVal === true ? 0 : null;
+        if (storedVersion !== null && storedVersion <= safeTargetVersion) {
+          delete pending[uid];
+          tx.update(roomRef, {
+            rtdbCleanupPending: pending,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      }
+      if (taskSnap.exists) {
+        const taskVersion = Number(taskSnap.data()?.targetVersion || 0);
+        if (taskVersion <= safeTargetVersion) {
+          tx.delete(leaveTaskRef);
+        }
+      }
+    });
+  }
+
+  async function rollbackNewMemberFromFirestore(roomId, uid, expectedVersion = null) {
     const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
     const participantRef = roomRef
       .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
@@ -530,6 +823,12 @@ function createWatchPartyHandlers({
         tx.get(participantRef),
       ]);
       if (!memberSnap.exists) return;
+      if (
+        expectedVersion !== null &&
+        Number(memberSnap.data()?.membershipVersion || 0) !== Number(expectedVersion)
+      ) {
+        return; // Newer join already superseded this failed join attempt
+      }
       tx.delete(participantRef);
       if (roomSnap.exists) {
         const currentCount = Number(roomSnap.data()?.participantCount || 0);
@@ -625,6 +924,7 @@ function createWatchPartyHandlers({
             categoryHint: content.categoryHint,
             maxParticipants: WATCH_PARTY_CONFIG.MAX_PARTICIPANTS,
             participantCount: 1,
+            membershipSeq: 1,
             lastCommandSequence: 1,
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
@@ -634,6 +934,7 @@ function createWatchPartyHandlers({
             displayName,
             role: 'HOST',
             isConnected: true,
+            membershipVersion: 1,
             joinedAt: FieldValue.serverTimestamp(),
             lastActiveAt: FieldValue.serverTimestamp(),
           });
@@ -674,6 +975,8 @@ function createWatchPartyHandlers({
             status: 'ACTIVE',
             hostId: uid,
             createdAt: serverTimestamp,
+            memberVersions: { [uid]: 1 },
+            revokedMemberVersions: {},
           },
           members: { [uid]: true },
           playbackState: {
@@ -715,7 +1018,15 @@ function createWatchPartyHandlers({
           uid,
           message: rtdbErr?.message || String(rtdbErr),
         });
-        await roomRtdbRef.remove().catch(() => {});
+        try {
+          await roomRtdbRef.remove();
+        } catch (cleanupErr) {
+          logger.warn('createWatchPartyRoom best-effort RTDB remove after init failure threw', {
+            roomId: createdRoomId,
+            uid,
+            message: cleanupErr?.message || String(cleanupErr),
+          });
+        }
         try {
           const rollbackRoomRef = db
             .collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS)
@@ -755,6 +1066,20 @@ function createWatchPartyHandlers({
             uid,
             message: rollbackErr?.message || String(rollbackErr),
           });
+          await recordCleanupTaskFailure(
+            cleanupTaskRefForClose(createdRoomId),
+            rollbackErr,
+            {
+              action: 'createWatchPartyRoom_rollback',
+              roomId: createdRoomId,
+              uid,
+            },
+            {
+              taskType: 'CLOSE_ROOM',
+              roomId: createdRoomId,
+              requestedBy: uid,
+            },
+          );
         }
         throw rtdbErr;
       }
@@ -860,23 +1185,46 @@ function createWatchPartyHandlers({
         const participantRef = roomRef
           .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
           .doc(uid);
-        const existingMember = await tx.get(participantRef);
+        const leaveTaskRef = cleanupTaskRefForLeave(roomId, uid);
+        const [existingMember, existingLeaveTask] = await Promise.all([
+          tx.get(participantRef),
+          tx.get(leaveTaskRef),
+        ]);
+
+        const nextMembershipSeq = Number(roomData.membershipSeq || 0) + 1;
+        const nextPendingCleanup = { ...(roomData.rtdbCleanupPending || {}) };
+        const hadPendingLeaveForUid = Object.prototype.hasOwnProperty.call(nextPendingCleanup, uid);
+        if (hadPendingLeaveForUid) {
+          delete nextPendingCleanup[uid];
+        }
 
         if (existingMember.exists) {
+          const existingVersion = Number(existingMember.data()?.membershipVersion || 0);
+          const effectiveVersion = Math.max(existingVersion, nextMembershipSeq);
           tx.set(
             participantRef,
             {
               displayName,
               isConnected: true,
+              membershipVersion: effectiveVersion,
               lastActiveAt: FieldValue.serverTimestamp(),
             },
             { merge: true },
           );
+          tx.update(roomRef, {
+            membershipSeq: effectiveVersion,
+            rtdbCleanupPending: nextPendingCleanup,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          if (existingLeaveTask.exists) {
+            tx.delete(leaveTaskRef);
+          }
           return {
             status: 'OK',
             roomId,
             roomData,
             wasExistingMember: true,
+            membershipVersion: effectiveVersion,
             role: existingMember.data()?.role || (roomData.hostId === uid ? 'HOST' : 'MEMBER'),
             participantCount: Number(roomData.participantCount || 1),
           };
@@ -895,19 +1243,26 @@ function createWatchPartyHandlers({
           displayName,
           role: 'MEMBER',
           isConnected: true,
+          membershipVersion: nextMembershipSeq,
           joinedAt: FieldValue.serverTimestamp(),
           lastActiveAt: FieldValue.serverTimestamp(),
         });
         tx.update(roomRef, {
           participantCount: nextCount,
+          membershipSeq: nextMembershipSeq,
+          rtdbCleanupPending: nextPendingCleanup,
           updatedAt: FieldValue.serverTimestamp(),
         });
+        if (existingLeaveTask.exists) {
+          tx.delete(leaveTaskRef);
+        }
 
         return {
           status: 'OK',
           roomId,
           roomData,
           wasExistingMember: false,
+          membershipVersion: nextMembershipSeq,
           role: 'MEMBER',
           participantCount: nextCount,
         };
@@ -945,9 +1300,11 @@ function createWatchPartyHandlers({
         return;
       }
 
-      // Mirror verified membership into RTDB via a non-resurrecting transaction so
-      // a late join can NEVER resurrect a room closed/deleted concurrently.
+      // Mirror verified membership into RTDB via a fail-closed, non-resurrecting, fenced
+      // transaction so a late join can NEVER resurrect a closing/deleted room or a revoked leave.
       const roomRtdb = rtdbRoomRef(rtdb, txOutcome.roomId);
+      const targetVersion = Number(txOutcome.membershipVersion || 1);
+      let rtdbAbortReason = null;
       let rtdbTx;
       try {
         rtdbTx = await roomRtdb.transaction((current) => {
@@ -955,17 +1312,48 @@ function createWatchPartyHandlers({
             !current ||
             typeof current !== 'object' ||
             !current.playbackState ||
-            (current.meta && current.meta.status && current.meta.status !== 'ACTIVE')
+            !current.meta ||
+            typeof current.meta !== 'object' ||
+            current.meta.status !== 'ACTIVE'
           ) {
-            return; // Abort: room was closed/removed concurrently
+            rtdbAbortReason = 'ROOM_CLOSED';
+            return; // Abort: room missing meta or closing/closed/deleted — NEVER resurrect!
           }
+          const currentMeta = { ...current.meta };
+          const memberVersions =
+            currentMeta.memberVersions && typeof currentMeta.memberVersions === 'object'
+              ? { ...currentMeta.memberVersions }
+              : {};
+          const revokedMemberVersions =
+            currentMeta.revokedMemberVersions &&
+            typeof currentMeta.revokedMemberVersions === 'object'
+              ? { ...currentMeta.revokedMemberVersions }
+              : {};
+
+          const revokedVersion = Number(revokedMemberVersions[uid] || 0);
+          if (targetVersion <= revokedVersion) {
+            rtdbAbortReason = 'MEMBERSHIP_REVOKED';
+            return; // Abort: delayed join for an already-revoked membership version
+          }
+
+          const existingRtdbVersion = Number(memberVersions[uid] || 0);
+          if (existingRtdbVersion > targetVersion) {
+            rtdbAbortReason = 'SUPERSEDED_BY_NEWER_JOIN';
+            return; // Abort: newer join already committed
+          }
+
           const members =
             current.members && typeof current.members === 'object'
               ? { ...current.members }
               : {};
           members[uid] = true;
+          memberVersions[uid] = targetVersion;
+          currentMeta.memberVersions = memberVersions;
+          currentMeta.revokedMemberVersions = revokedMemberVersions;
+
           return {
             ...current,
+            meta: currentMeta,
             members,
           };
         });
@@ -974,15 +1362,17 @@ function createWatchPartyHandlers({
           roomId: txOutcome.roomId,
           uid,
           wasExistingMember: txOutcome.wasExistingMember,
+          membershipVersion: targetVersion,
           message: rtdbErr?.message || String(rtdbErr),
         });
         if (!txOutcome.wasExistingMember) {
           try {
-            await rollbackNewMemberFromFirestore(txOutcome.roomId, uid);
+            await rollbackNewMemberFromFirestore(txOutcome.roomId, uid, targetVersion);
           } catch (rollbackErr) {
             logger.error('joinWatchPartyRoom Firestore compensation failed', {
               roomId: txOutcome.roomId,
               uid,
+              membershipVersion: targetVersion,
               message: rollbackErr?.message || String(rollbackErr),
             });
           }
@@ -991,14 +1381,24 @@ function createWatchPartyHandlers({
       }
 
       if (!rtdbTx || !rtdbTx.committed) {
-        if (!txOutcome.wasExistingMember) {
-          await rollbackNewMemberFromFirestore(txOutcome.roomId, uid).catch((rollbackErr) => {
-            logger.error('joinWatchPartyRoom closed-room Firestore compensation failed', {
+        if (!txOutcome.wasExistingMember && rtdbAbortReason !== 'SUPERSEDED_BY_NEWER_JOIN') {
+          try {
+            await rollbackNewMemberFromFirestore(txOutcome.roomId, uid, targetVersion);
+          } catch (rollbackErr) {
+            logger.error('joinWatchPartyRoom aborted-RTDB Firestore compensation failed', {
               roomId: txOutcome.roomId,
               uid,
+              rtdbAbortReason,
               message: rollbackErr?.message || String(rollbackErr),
             });
+          }
+        }
+        if (rtdbAbortReason === 'MEMBERSHIP_REVOKED') {
+          res.status(409).json({
+            error: 'JOIN_SUPERSEDED',
+            message: 'Odaya katılım isteği eş zamanlı ayrılma nedeniyle iptal edildi. Lütfen tekrar deneyin.',
           });
+          return;
         }
         res.status(410).json({
           error: 'ROOM_CLOSED',
@@ -1038,16 +1438,34 @@ function createWatchPartyHandlers({
   /**
    * 3. POST /leaveWatchPartyRoom
    * Open to active members and hosts (even if host's Premium has expired).
-   * Strictly verifies active membership, host ownership, or a pending RTDB cleanup retry
-   * before mutating Firestore/RTDB. Non-members receive 403 NOT_ROOM_MEMBER with ZERO writes.
-   * Guards room code deletion with `codeSnap.data()?.roomId === roomId` so a reused code
-   * owned by a newer room is never deleted.
+   * Security & Consistency Guarantees:
+   * - Fail-closed when RTDB is unavailable (`503 RTDB_NOT_CONFIGURED`) — NEVER returns 200.
+   * - Unauthorized non-members receive `403 NOT_ROOM_MEMBER` with ZERO Firestore/RTDB writes.
+   * - Phase 1 (Firestore tx): Transitions host/last-member rooms to `CLOSING` (not `CLOSED`!)
+   *   or removes regular member & decrements `participantCount` ONCE, while atomically persisting
+   *   a durable fenced cleanup task in `watch_party_cleanup_tasks`.
+   * - Phase 2 (RTDB): Atomically revokes room/member RTDB access with monotonic `targetVersion`
+   *   fencing so a stale leave NEVER deletes a newer rejoin. On RTDB failure, returns 500
+   *   (`cleanupPending: true`) and leaves the durable task `PENDING` — NEVER returns 200.
+   * - Phase 3 (Firestore tx): Finalizes `CLOSING -> CLOSED` or clears pending leave task.
+   * - Guards room code deletion with `codeSnap.data()?.roomId === roomId`.
    */
   const leaveWatchPartyRoomHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
     if (!decoded) return;
 
     const rtdb = getRtdb();
+    if (!rtdb) {
+      logger.error('leaveWatchPartyRoom aborted: RTDB is not configured', {
+        uid: decoded.uid,
+      });
+      res.status(503).json({
+        error: 'RTDB_NOT_CONFIGURED',
+        message: 'Realtime Database yapılandırılmamış; çıkış erişimi iptal edilemedi.',
+      });
+      return;
+    }
+
     try {
       const uid = decoded.uid;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -1062,14 +1480,22 @@ function createWatchPartyHandlers({
       const participantRef = roomRef
         .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
         .doc(uid);
+      const leaveTaskRef = cleanupTaskRefForLeave(roomId, uid);
+      const closeTaskRef = cleanupTaskRefForClose(roomId);
 
       const outcome = await db.runTransaction(async (tx) => {
-        const [roomSnap, memberSnap] = await Promise.all([
+        const [roomSnap, memberSnap, leaveTaskSnap, closeTaskSnap] = await Promise.all([
           tx.get(roomRef),
           tx.get(participantRef),
+          tx.get(leaveTaskRef),
+          tx.get(closeTaskRef),
         ]);
         if (!roomSnap.exists) {
-          return { status: 'NOT_FOUND', roomClosed: false, roomCode: null, isCleanupRetry: false };
+          return {
+            status: 'NOT_FOUND',
+            roomClosed: false,
+            targetVersion: 0,
+          };
         }
 
         const roomData = roomSnap.data();
@@ -1078,17 +1504,26 @@ function createWatchPartyHandlers({
           roomData.rtdbCleanupPending && typeof roomData.rtdbCleanupPending === 'object'
             ? roomData.rtdbCleanupPending
             : {};
-        const hasPendingCleanup = pendingCleanupMap[uid] === true;
+        const hasPendingLeaveCleanup =
+          Object.prototype.hasOwnProperty.call(pendingCleanupMap, uid) ||
+          (leaveTaskSnap.exists && leaveTaskSnap.data()?.status === 'PENDING');
 
-        if (!memberSnap.exists && !isHost && !hasPendingCleanup) {
-          return { status: 'NOT_MEMBER', roomClosed: false, roomCode: null, isCleanupRetry: false };
+        if (!memberSnap.exists && !isHost && !hasPendingLeaveCleanup) {
+          return {
+            status: 'NOT_MEMBER',
+            roomClosed: false,
+            targetVersion: 0,
+          };
         }
 
         const currentCount = Number(roomData.participantCount || 0);
         const nextCount = memberSnap.exists ? Math.max(0, currentCount - 1) : currentCount;
-        const shouldClose = isHost || nextCount === 0 || roomData.status === 'CLOSED';
+        const shouldClose =
+          isHost ||
+          nextCount === 0 ||
+          roomData.status === 'CLOSING' ||
+          roomData.status === 'CLOSED';
 
-        // Read code document BEFORE any writes so we only delete if still owned by this roomId
         let codeRef = null;
         let codeSnap = null;
         if (shouldClose && roomData.roomCode) {
@@ -1102,29 +1537,97 @@ function createWatchPartyHandlers({
           tx.delete(participantRef);
         }
 
-        if (shouldClose && roomData.status === 'ACTIVE') {
-          tx.update(roomRef, {
-            status: 'CLOSED',
-            participantCount: nextCount,
-            closedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        } else if (roomData.status === 'ACTIVE' && memberSnap.exists) {
-          tx.update(roomRef, {
-            participantCount: nextCount,
-            updatedAt: FieldValue.serverTimestamp(),
-          });
+        if (shouldClose) {
+          const alreadyFinalizedClosed =
+            roomData.status === 'CLOSED' && !closeTaskSnap.exists;
+
+          if (!alreadyFinalizedClosed) {
+            tx.update(roomRef, {
+              status: 'CLOSING',
+              participantCount: nextCount,
+              closingAt: roomData.closingAt || FieldValue.serverTimestamp(),
+              rtdbCleanupState: 'PENDING',
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+            const nowMs = clockMs();
+            tx.set(
+              closeTaskRef,
+              {
+                taskType: 'CLOSE_ROOM',
+                roomId,
+                requestedBy: uid,
+                status: 'PENDING',
+                attempts: Number(closeTaskSnap.exists ? closeTaskSnap.data()?.attempts || 0 : 0) + 1,
+                leaseOwner: `inline_leave_close_${uid}`,
+                leaseExpiresAtMs: nowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS,
+                nextAttemptAtMs: 0,
+                createdAt:
+                  (closeTaskSnap.exists && closeTaskSnap.data()?.createdAt) ||
+                  FieldValue.serverTimestamp(),
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+          }
+
+          if (leaveTaskSnap.exists) {
+            tx.delete(leaveTaskRef);
+          }
+
+          if (codeRef && codeSnap && codeSnap.exists && codeSnap.data()?.roomId === roomId) {
+            tx.delete(codeRef);
+          }
+
+          return {
+            status: 'OK',
+            roomClosed: true,
+            targetVersion: 0,
+          };
         }
 
-        if (codeRef && codeSnap && codeSnap.exists && codeSnap.data()?.roomId === roomId) {
-          tx.delete(codeRef);
-        }
+        // Regular member leaving an ACTIVE room
+        const storedPendingVal = pendingCleanupMap[uid];
+        const fallbackPendingVersion =
+          typeof storedPendingVal === 'number' ? storedPendingVal : 0;
+        const targetVersion = memberSnap.exists
+          ? Number(memberSnap.data()?.membershipVersion || 0)
+          : Number(
+              (leaveTaskSnap.exists && leaveTaskSnap.data()?.targetVersion) ??
+                fallbackPendingVersion,
+            );
+
+        const nextPendingMap = { ...pendingCleanupMap, [uid]: targetVersion };
+        tx.update(roomRef, {
+          participantCount: nextCount,
+          rtdbCleanupPending: nextPendingMap,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        const leaveNowMs = clockMs();
+        tx.set(
+          leaveTaskRef,
+          {
+            taskType: 'REVOKE_MEMBER',
+            roomId,
+            uid,
+            targetVersion,
+            status: 'PENDING',
+            attempts: Number(leaveTaskSnap.exists ? leaveTaskSnap.data()?.attempts || 0 : 0) + 1,
+            leaseOwner: `inline_leave_${uid}`,
+            leaseExpiresAtMs: leaveNowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS,
+            nextAttemptAtMs: 0,
+            createdAt:
+              (leaveTaskSnap.exists && leaveTaskSnap.data()?.createdAt) ||
+              FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true },
+        );
 
         return {
           status: 'OK',
-          roomClosed: shouldClose,
-          roomCode: roomData.roomCode || null,
-          isCleanupRetry: !memberSnap.exists && hasPendingCleanup,
+          roomClosed: false,
+          targetVersion,
         };
       });
 
@@ -1144,49 +1647,44 @@ function createWatchPartyHandlers({
         return;
       }
 
-      if (rtdb) {
-        const roomRtdb = rtdbRoomRef(rtdb, roomId);
-        try {
-          if (outcome.roomClosed) {
-            await roomRtdb.remove();
-          } else {
-            await roomRtdb.update({
-              [`members/${uid}`]: null,
-              [`presence/${uid}`]: null,
-              [`connectionStatus/${uid}`]: null,
-            });
-          }
-          if (outcome.isCleanupRetry) {
-            await db.runTransaction(async (tx) => {
-              const latest = await tx.get(roomRef);
-              if (!latest.exists) return;
-              const pending = { ...(latest.data()?.rtdbCleanupPending || {}) };
-              delete pending[uid];
-              tx.update(roomRef, {
-                rtdbCleanupPending: pending,
-                updatedAt: FieldValue.serverTimestamp(),
-              });
-            }).catch(() => {});
-          }
-        } catch (rtdbErr) {
-          logger.error('leaveWatchPartyRoom RTDB cleanup failed; marking retryable cleanup', {
+      // Phase 2: Authoritative RTDB access revocation BEFORE reporting success
+      try {
+        if (outcome.roomClosed) {
+          await revokeRoomRtdbAccess(rtdb, roomId);
+        } else {
+          await revokeMemberRtdbAccess(rtdb, roomId, uid, outcome.targetVersion);
+        }
+      } catch (rtdbErr) {
+        logger.error('leaveWatchPartyRoom RTDB revocation failed; durable cleanup remains PENDING', {
+          roomId,
+          uid,
+          roomClosed: outcome.roomClosed,
+          targetVersion: outcome.targetVersion,
+          message: rtdbErr?.message || String(rtdbErr),
+        });
+        await recordCleanupTaskFailure(
+          outcome.roomClosed ? closeTaskRef : leaveTaskRef,
+          rtdbErr,
+          {
+            action: 'leaveWatchPartyRoom',
             roomId,
             uid,
             roomClosed: outcome.roomClosed,
-            message: rtdbErr?.message || String(rtdbErr),
-          });
-          await db.runTransaction(async (tx) => {
-            const latest = await tx.get(roomRef);
-            if (!latest.exists) return;
-            const pending = { ...(latest.data()?.rtdbCleanupPending || {}) };
-            pending[uid] = true;
-            tx.update(roomRef, {
-              rtdbCleanupPending: pending,
-              updatedAt: FieldValue.serverTimestamp(),
-            });
-          }).catch(() => {});
-          throw rtdbErr;
-        }
+          },
+        );
+        res.status(500).json({
+          error: 'LEAVE_ROOM_FAILED',
+          cleanupPending: true,
+          message: 'Gerçek zamanlı oda erişimi iptal edilemedi. Lütfen tekrar deneyin.',
+        });
+        return;
+      }
+
+      // Phase 3: Finalize Firestore only after RTDB access revocation succeeded
+      if (outcome.roomClosed) {
+        await finalizeRoomCloseInFirestore(roomId);
+      } else {
+        await finalizeMemberLeaveInFirestore(roomId, uid, outcome.targetVersion);
       }
 
       res.status(200).json({ ok: true, roomClosed: outcome.roomClosed });
@@ -1204,8 +1702,14 @@ function createWatchPartyHandlers({
 
   /**
    * 4. POST /closeWatchPartyRoom
-   * Host-only idempotent endpoint that terminates the room, safely releases the room code
-   * (only if still owned by this `roomId`), and wipes RTDB state.
+   * Host-only idempotent endpoint using a safe 3-phase CLOSING -> RTDB revoke -> CLOSED flow:
+   * - Fail-closed if RTDB is unavailable (`503 RTDB_NOT_CONFIGURED`) — NEVER returns 200.
+   * - Phase 1 (Firestore tx): Moves room to `CLOSING`, deletes room code ONLY IF still owned by
+   *   this `roomId`, and atomically creates a durable `CLOSE_ROOM` cleanup task.
+   * - Phase 2 (RTDB): Atomically sets `meta.status = 'CLOSING'` & clears `members`, then removes
+   *   the RTDB room node. On any RTDB error, keeps room `CLOSING` with task `PENDING` and returns
+   *   500 (`cleanupPending: true`) — NEVER reports closure succeeded.
+   * - Phase 3 (Firestore tx): Marks room `CLOSED` and clears the durable cleanup task.
    * Allowed even if the host's Premium subscription has expired.
    */
   const closeWatchPartyRoomHandler = async (req, res) => {
@@ -1213,6 +1717,17 @@ function createWatchPartyHandlers({
     if (!decoded) return;
 
     const rtdb = getRtdb();
+    if (!rtdb) {
+      logger.error('closeWatchPartyRoom aborted: RTDB is not configured', {
+        uid: decoded.uid,
+      });
+      res.status(503).json({
+        error: 'RTDB_NOT_CONFIGURED',
+        message: 'Realtime Database yapılandırılmamış; oda kapatılamadı.',
+      });
+      return;
+    }
+
     try {
       const uid = decoded.uid;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -1224,13 +1739,19 @@ function createWatchPartyHandlers({
       }
 
       const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
+      const closeTaskRef = cleanupTaskRefForClose(roomId);
+
+      // Phase 1: Atomic Firestore transition to CLOSING + durable cleanup task creation
       const outcome = await db.runTransaction(async (tx) => {
-        const roomSnap = await tx.get(roomRef);
+        const [roomSnap, closeTaskSnap] = await Promise.all([
+          tx.get(roomRef),
+          tx.get(closeTaskRef),
+        ]);
         if (!roomSnap.exists) return { status: 'NOT_FOUND' };
         const roomData = roomSnap.data();
         if (roomData.hostId !== uid) return { status: 'FORBIDDEN' };
 
-        const alreadyClosed = roomData.status === 'CLOSED';
+        const alreadyClosed = roomData.status === 'CLOSED' && !closeTaskSnap.exists;
         let codeRef = null;
         let codeSnap = null;
         if (roomData.roomCode) {
@@ -1242,10 +1763,30 @@ function createWatchPartyHandlers({
 
         if (!alreadyClosed) {
           tx.update(roomRef, {
-            status: 'CLOSED',
-            closedAt: FieldValue.serverTimestamp(),
+            status: 'CLOSING',
+            closingAt: roomData.closingAt || FieldValue.serverTimestamp(),
+            rtdbCleanupState: 'PENDING',
             updatedAt: FieldValue.serverTimestamp(),
           });
+          const closeNowMs = clockMs();
+          tx.set(
+            closeTaskRef,
+            {
+              taskType: 'CLOSE_ROOM',
+              roomId,
+              requestedBy: uid,
+              status: 'PENDING',
+              attempts: Number(closeTaskSnap.exists ? closeTaskSnap.data()?.attempts || 0 : 0) + 1,
+              leaseOwner: `inline_close_${uid}`,
+              leaseExpiresAtMs: closeNowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS,
+              nextAttemptAtMs: 0,
+              createdAt:
+                (closeTaskSnap.exists && closeTaskSnap.data()?.createdAt) ||
+                FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
         }
 
         // Guard code deletion so a reused code belonging to a newer room is NEVER deleted
@@ -1268,8 +1809,31 @@ function createWatchPartyHandlers({
         return;
       }
 
-      if (rtdb) {
-        await rtdbRoomRef(rtdb, roomId).remove();
+      // Phase 2: Atomic RTDB revocation + removal BEFORE reporting closure complete
+      try {
+        await revokeRoomRtdbAccess(rtdb, roomId);
+      } catch (rtdbErr) {
+        logger.error('closeWatchPartyRoom RTDB revocation failed; room remains CLOSING', {
+          roomId,
+          uid,
+          message: rtdbErr?.message || String(rtdbErr),
+        });
+        await recordCleanupTaskFailure(closeTaskRef, rtdbErr, {
+          action: 'closeWatchPartyRoom',
+          roomId,
+          uid,
+        });
+        res.status(500).json({
+          error: 'CLOSE_ROOM_FAILED',
+          cleanupPending: true,
+          message: 'Gerçek zamanlı oda erişimi iptal edilemedi. Oda kapatma yeniden denenecek.',
+        });
+        return;
+      }
+
+      // Phase 3: Finalize Firestore room to CLOSED and remove durable cleanup task
+      if (!outcome.alreadyClosed) {
+        await finalizeRoomCloseInFirestore(roomId);
       }
 
       res.status(200).json({ ok: true, alreadyClosed: outcome.alreadyClosed });
@@ -1390,11 +1954,13 @@ function createWatchPartyHandlers({
           !current ||
           typeof current !== 'object' ||
           !current.playbackState ||
-          (current.meta && current.meta.status && current.meta.status !== 'ACTIVE') ||
+          !current.meta ||
+          typeof current.meta !== 'object' ||
+          current.meta.status !== 'ACTIVE' ||
           !current.members ||
           current.members[uid] !== true
         ) {
-          return; // Abort: room closed/removed concurrently — NEVER resurrect!
+          return; // Abort: room missing meta, closing/closed, or deleted — NEVER resurrect!
         }
 
         const prevSeq = Number(current.playbackState.commandSequence || 0);
@@ -1613,6 +2179,302 @@ function createWatchPartyHandlers({
     }
   };
 
+  /**
+   * Idempotent, concurrency-safe durable cleanup reconciler for `watch_party_cleanup_tasks`.
+   *
+   * Safety & cost guarantees:
+   * - Single bounded Firestore query (`where('status', '==', 'PENDING').limit(effectiveLimit)`):
+   *   requires ONLY Firestore's built-in single-field index on `status` (ZERO composite indexes)
+   *   and executes 1 read / 0 writes / 0 RTDB calls when the queue is empty.
+   * - Transactional per-task lease (`leaseOwner`, `leaseExpiresAtMs`): concurrent runs cannot
+   *   double-process the same task; crashed workers automatically expire after 90s.
+   * - Bounded retries & capped exponential backoff: tasks exceeding `CLEANUP_MAX_ATTEMPTS` (12)
+   *   or carrying malformed payloads move to terminal `status: 'DEAD_LETTER'` so retries and
+   *   costs are strictly bounded.
+   * - Active-room & newer-rejoin fencing: NEVER closes an `ACTIVE` room and NEVER revokes a
+   *   member whose `membershipVersion > targetVersion`.
+   */
+  async function processPendingCleanupTasks({
+    limit = WATCH_PARTY_CONFIG.CLEANUP_BATCH_LIMIT,
+    workerId = null,
+  } = {}) {
+    const rtdb = getRtdb();
+    if (!rtdb) {
+      const err = new Error('RTDB_NOT_CONFIGURED');
+      logger.error('processPendingCleanupTasks aborted: RTDB is not configured');
+      throw err;
+    }
+
+    const effectiveLimit = Math.max(
+      1,
+      Math.min(
+        Math.floor(Number(limit) || WATCH_PARTY_CONFIG.CLEANUP_BATCH_LIMIT),
+        WATCH_PARTY_CONFIG.CLEANUP_MAX_BATCH_LIMIT,
+      ),
+    );
+    const activeWorkerId =
+      typeof workerId === 'string' && workerId.trim()
+        ? workerId.trim()
+        : `reconciler_${clockMs()}_${crypto.randomBytes(4).toString('hex')}`;
+
+    const summary = {
+      processed: 0,
+      claimed: 0,
+      succeeded: 0,
+      skippedStale: 0,
+      skippedLocked: 0,
+      skippedBackoff: 0,
+      deadLettered: 0,
+      failed: 0,
+      errors: [],
+    };
+
+    const pendingSnap = await db
+      .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+      .where('status', '==', 'PENDING')
+      .limit(effectiveLimit)
+      .get();
+
+    const docs = Array.isArray(pendingSnap?.docs) ? pendingSnap.docs : [];
+    if (docs.length === 0) {
+      return summary;
+    }
+
+    for (const taskDoc of docs) {
+      summary.processed += 1;
+      const initialTask = taskDoc.data() || {};
+      const nowMs = clockMs();
+
+      // Fast-path pre-checks avoid unnecessary transactions when locked or in backoff
+      if (
+        typeof initialTask.leaseExpiresAtMs === 'number' &&
+        initialTask.leaseExpiresAtMs > nowMs
+      ) {
+        summary.skippedLocked += 1;
+        continue;
+      }
+      if (
+        typeof initialTask.nextAttemptAtMs === 'number' &&
+        initialTask.nextAttemptAtMs > nowMs
+      ) {
+        summary.skippedBackoff += 1;
+        continue;
+      }
+
+      const taskRef = db
+        .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+        .doc(taskDoc.id);
+
+      // Atomically claim a per-task lease and enforce retry cap / payload validity
+      let claimResult;
+      try {
+        claimResult = await db.runTransaction(async (tx) => {
+          const snap = await tx.get(taskRef);
+          if (!snap.exists) {
+            return { outcome: 'GONE' };
+          }
+          const current = snap.data() || {};
+          if (current.status !== 'PENDING') {
+            return { outcome: 'NOT_PENDING' };
+          }
+          if (
+            typeof current.leaseExpiresAtMs === 'number' &&
+            current.leaseExpiresAtMs > nowMs
+          ) {
+            return { outcome: 'LOCKED' };
+          }
+          if (
+            typeof current.nextAttemptAtMs === 'number' &&
+            current.nextAttemptAtMs > nowMs
+          ) {
+            return { outcome: 'BACKOFF' };
+          }
+
+          const isCloseTask =
+            current.taskType === 'CLOSE_ROOM' && isValidSafeId(current.roomId);
+          const isRevokeTask =
+            current.taskType === 'REVOKE_MEMBER' &&
+            isValidSafeId(current.roomId) &&
+            isValidSafeId(current.uid);
+
+          if (!isCloseTask && !isRevokeTask) {
+            tx.set(
+              taskRef,
+              {
+                status: 'DEAD_LETTER',
+                leaseOwner: null,
+                leaseExpiresAtMs: 0,
+                nextAttemptAtMs: null,
+                deadLetteredAtMs: nowMs,
+                lastError: 'INVALID_CLEANUP_TASK_PAYLOAD',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+            return { outcome: 'INVALID_DEAD_LETTER', task: current };
+          }
+
+          const currentAttempts = Number(current.attempts || 0);
+          if (currentAttempts >= WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS) {
+            tx.set(
+              taskRef,
+              {
+                status: 'DEAD_LETTER',
+                leaseOwner: null,
+                leaseExpiresAtMs: 0,
+                nextAttemptAtMs: null,
+                deadLetteredAtMs: nowMs,
+                lastError: current.lastError || 'MAX_CLEANUP_ATTEMPTS_EXCEEDED',
+                updatedAt: FieldValue.serverTimestamp(),
+              },
+              { merge: true },
+            );
+            return { outcome: 'EXHAUSTED_DEAD_LETTER', task: current };
+          }
+
+          const nextAttempts = currentAttempts + 1;
+          tx.set(
+            taskRef,
+            {
+              leaseOwner: activeWorkerId,
+              leaseExpiresAtMs: nowMs + WATCH_PARTY_CONFIG.CLEANUP_LEASE_TTL_MS,
+              attempts: nextAttempts,
+              lastAttemptAtMs: nowMs,
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true },
+          );
+          return {
+            outcome: 'CLAIMED',
+            task: { ...current, attempts: nextAttempts },
+          };
+        });
+      } catch (claimErr) {
+        summary.failed += 1;
+        summary.errors.push({
+          taskId: taskDoc.id,
+          message: claimErr?.message || String(claimErr),
+        });
+        logger.error('processPendingCleanupTasks failed to claim task lease', {
+          taskId: taskDoc.id,
+          message: claimErr?.message || String(claimErr),
+        });
+        continue;
+      }
+
+      if (claimResult.outcome === 'GONE' || claimResult.outcome === 'NOT_PENDING') {
+        continue;
+      }
+      if (claimResult.outcome === 'LOCKED') {
+        summary.skippedLocked += 1;
+        continue;
+      }
+      if (claimResult.outcome === 'BACKOFF') {
+        summary.skippedBackoff += 1;
+        continue;
+      }
+      if (claimResult.outcome === 'INVALID_DEAD_LETTER') {
+        summary.deadLettered += 1;
+        logger.warn('processPendingCleanupTasks moved invalid cleanup task to DEAD_LETTER', {
+          taskId: taskDoc.id,
+          taskType: claimResult.task?.taskType || null,
+        });
+        continue;
+      }
+      if (claimResult.outcome === 'EXHAUSTED_DEAD_LETTER') {
+        summary.deadLettered += 1;
+        logger.error('processPendingCleanupTasks moved exhausted task to DEAD_LETTER', {
+          taskId: taskDoc.id,
+          taskType: claimResult.task?.taskType || null,
+          roomId: claimResult.task?.roomId || null,
+          attempts: claimResult.task?.attempts || 0,
+        });
+        continue;
+      }
+
+      summary.claimed += 1;
+      const task = claimResult.task;
+
+      try {
+        if (task.taskType === 'CLOSE_ROOM') {
+          const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
+          const roomSnap = await roomRef.get();
+          const roomStatus = roomSnap.exists ? roomSnap.data()?.status : null;
+          if (roomSnap.exists && roomStatus !== 'CLOSING' && roomStatus !== 'CLOSED') {
+            // Never close or revoke an ACTIVE (or non-closing) room from a stale task
+            await taskRef.delete();
+            summary.skippedStale += 1;
+            continue;
+          }
+          await revokeRoomRtdbAccess(rtdb, task.roomId);
+          await finalizeRoomCloseInFirestore(task.roomId);
+          summary.succeeded += 1;
+        } else if (task.taskType === 'REVOKE_MEMBER') {
+          const targetVersion = Number(task.targetVersion || 0);
+          const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
+          const participantRef = roomRef
+            .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
+            .doc(task.uid);
+          const memberSnap = await participantRef.get();
+
+          if (
+            memberSnap.exists &&
+            Number(memberSnap.data()?.membershipVersion || 0) > targetVersion
+          ) {
+            // User already rejoined with a strictly newer version; retire stale task safely
+            await finalizeMemberLeaveInFirestore(task.roomId, task.uid, targetVersion);
+            summary.skippedStale += 1;
+            continue;
+          }
+
+          const revokeRes = await revokeMemberRtdbAccess(
+            rtdb,
+            task.roomId,
+            task.uid,
+            targetVersion,
+          );
+          await finalizeMemberLeaveInFirestore(task.roomId, task.uid, targetVersion);
+          if (revokeRes.outcome === 'STALE_SUPERSEDED') {
+            summary.skippedStale += 1;
+          } else {
+            summary.succeeded += 1;
+          }
+        }
+      } catch (taskErr) {
+        summary.failed += 1;
+        summary.errors.push({
+          taskId: taskDoc.id,
+          message: taskErr?.message || String(taskErr),
+        });
+        logger.error('processPendingCleanupTasks failed to process task', {
+          taskId: taskDoc.id,
+          taskType: task.taskType || null,
+          roomId: task.roomId || null,
+          attempts: task.attempts,
+          message: taskErr?.message || String(taskErr),
+        });
+        const failureOutcome = await recordCleanupTaskFailure(
+          taskRef,
+          taskErr,
+          {
+            action: 'processPendingCleanupTasks',
+            taskId: taskDoc.id,
+            roomId: task.roomId || null,
+          },
+          {
+            attempts: task.attempts,
+            expectedLeaseOwner: activeWorkerId,
+          },
+        );
+        if (failureOutcome.movedToDeadLetter) {
+          summary.deadLettered += 1;
+        }
+      }
+    }
+
+    return summary;
+  }
+
   return {
     createWatchPartyRoom: createWatchPartyRoomHandler,
     joinWatchPartyRoom: joinWatchPartyRoomHandler,
@@ -1620,16 +2482,27 @@ function createWatchPartyHandlers({
     closeWatchPartyRoom: closeWatchPartyRoomHandler,
     sendPlaybackCommand: sendPlaybackCommandHandler,
     sendWatchPartyMessage: sendWatchPartyMessageHandler,
+    processPendingCleanupTasks,
   };
 }
 
 function createWatchPartyFunctions({ admin, db, rtdbUrl = WATCH_PARTY_RTDB_URL }) {
   const { onRequest } = require('firebase-functions/v2/https');
+  const { onSchedule } = require('firebase-functions/v2/scheduler');
+  const logger = require('firebase-functions/logger');
   const handlers = createWatchPartyHandlers({ admin, db, rtdbUrl });
   const endpointOpts = {
     region: 'us-central1',
     timeoutSeconds: 20,
     memory: '256MiB',
+  };
+  const cleanupScheduleOpts = {
+    schedule: WATCH_PARTY_CONFIG.CLEANUP_SCHEDULE,
+    region: 'us-central1',
+    timeoutSeconds: 60,
+    memory: '256MiB',
+    maxInstances: 1,
+    retryCount: 0,
   };
 
   return {
@@ -1639,6 +2512,18 @@ function createWatchPartyFunctions({ admin, db, rtdbUrl = WATCH_PARTY_RTDB_URL }
     closeWatchPartyRoom: onRequest(endpointOpts, handlers.closeWatchPartyRoom),
     sendPlaybackCommand: onRequest(endpointOpts, handlers.sendPlaybackCommand),
     sendWatchPartyMessage: onRequest(endpointOpts, handlers.sendWatchPartyMessage),
+    reconcileWatchPartyCleanup: onSchedule(cleanupScheduleOpts, async () => {
+      const summary = await handlers.processPendingCleanupTasks({
+        limit: WATCH_PARTY_CONFIG.CLEANUP_BATCH_LIMIT,
+      });
+      if (
+        summary.processed > 0 ||
+        summary.failed > 0 ||
+        summary.deadLettered > 0
+      ) {
+        logger.info('reconcileWatchPartyCleanup run completed', summary);
+      }
+    }),
   };
 }
 
@@ -1656,6 +2541,7 @@ module.exports = {
   sanitizeContentPayload,
   sanitizeChatMessage,
   evaluateRateLimitWindow,
+  computeCleanupBackoffMs,
   createWatchPartyHandlers,
   createWatchPartyFunctions,
 };

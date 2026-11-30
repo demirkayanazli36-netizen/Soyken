@@ -80,11 +80,16 @@ enum class WatchPartyPlaybackAction(val wireValue: String) {
 
 enum class WatchPartyRoomStatus(val wireValue: String) {
     ACTIVE("ACTIVE"),
+    CLOSING("CLOSING"),
     CLOSED("CLOSED");
 
     companion object {
         fun fromWire(value: String?): WatchPartyRoomStatus {
-            return if (value.equals("CLOSED", ignoreCase = true)) CLOSED else ACTIVE
+            return when (value?.trim()?.uppercase(Locale.ROOT)) {
+                "ACTIVE" -> ACTIVE
+                "CLOSING" -> CLOSING
+                else -> CLOSED
+            }
         }
     }
 }

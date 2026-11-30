@@ -335,4 +335,87 @@ test('closed Watch Party room denies read access to room, participants, and mess
   }
 });
 
+test('CLOSING Watch Party room immediately denies read access to host, members, and outsiders', async () => {
+  await seedWatchPartyRoom('room_closing_1');
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = dbFor(ctx);
+    await adminDb.doc('watch_party_rooms/room_closing_1').update({
+      status: 'CLOSING',
+    });
+    await adminDb.doc('watch_party_cleanup_tasks/close_room_closing_1').set({
+      taskType: 'CLOSE_ROOM',
+      roomId: 'room_closing_1',
+      status: 'PENDING',
+    });
+  });
+
+  const aliceDb = dbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+  const bobDb = dbFor(
+    testEnv.authenticatedContext('bob', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+  const charlieDb = dbFor(
+    testEnv.authenticatedContext('charlie', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  for (const db of [aliceDb, bobDb, charlieDb]) {
+    await assertFails(db.doc('watch_party_rooms/room_closing_1').get());
+    await assertFails(db.collection('watch_party_rooms/room_closing_1/participants').get());
+    await assertFails(db.collection('watch_party_rooms/room_closing_1/messages').get());
+    await assertFails(db.doc('watch_party_cleanup_tasks/close_room_closing_1').get());
+    await assertFails(db.collection('watch_party_cleanup_tasks').get());
+    await assertFails(
+      db.doc('watch_party_cleanup_tasks/close_room_closing_1').delete(),
+    );
+  }
+});
+
+test('missing or empty firebase.sign_in_provider claim is denied fail-closed for Watch Party while real Google users succeed', async () => {
+  await seedWatchPartyRoom('room_provider_check');
+
+  const missingFirebaseDb = dbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: null,
+    }),
+  );
+  const missingProviderDb = dbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: {},
+    }),
+  );
+  const emptyProviderDb = dbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: '' },
+    }),
+  );
+  const validGoogleDb = dbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  for (const db of [missingFirebaseDb, missingProviderDb, emptyProviderDb]) {
+    await assertFails(db.doc('watch_party_rooms/room_provider_check').get());
+    await assertFails(db.collection('watch_party_rooms/room_provider_check/participants').get());
+    await assertFails(db.collection('watch_party_rooms/room_provider_check/messages').get());
+  }
+
+  await assertSucceeds(validGoogleDb.doc('watch_party_rooms/room_provider_check').get());
+  await assertSucceeds(
+    validGoogleDb.collection('watch_party_rooms/room_provider_check/participants').get(),
+  );
+  await assertSucceeds(
+    validGoogleDb.collection('watch_party_rooms/room_provider_check/messages').get(),
+  );
+});
+
+
 

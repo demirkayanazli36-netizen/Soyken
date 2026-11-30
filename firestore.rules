@@ -47,9 +47,13 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     function isNonAnonymousUser() {
       return isSignedIn()
-        && (!('firebase' in request.auth.token)
-            || !('sign_in_provider' in request.auth.token.firebase)
-            || request.auth.token.firebase.sign_in_provider != 'anonymous');
+        && request.auth.token != null
+        && ('firebase' in request.auth.token)
+        && request.auth.token.firebase is map
+        && ('sign_in_provider' in request.auth.token.firebase)
+        && request.auth.token.firebase.sign_in_provider is string
+        && request.auth.token.firebase.sign_in_provider.size() > 0
+        && request.auth.token.firebase.sign_in_provider != 'anonymous';
     }
 
     function isWatchPartyRoomActive(roomId) {
@@ -80,12 +84,16 @@ service cloud.firestore {
       }
     }
 
-    // Server-only room code collision index and rate-limiting state.
+    // Server-only room code collision index, rate-limiting state, and durable cleanup tasks.
     match /watch_party_room_codes/{roomCode} {
       allow read, write: if false;
     }
 
     match /watch_party_rate_limits/{limitKey} {
+      allow read, write: if false;
+    }
+
+    match /watch_party_cleanup_tasks/{taskId} {
       allow read, write: if false;
     }
   }

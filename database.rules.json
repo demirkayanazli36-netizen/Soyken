@@ -12,31 +12,31 @@
             ".write": false
           },
           "members": {
-            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
             ".write": false
           },
           "playbackState": {
-            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
             ".write": false
           },
           "synchronizationEvents": {
-            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
             ".write": false,
             ".indexOn": ["commandSequence"]
           },
           "presence": {
-            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
             "$uid": {
-              ".write": "auth != null && auth.uid === $uid && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+              ".write": "auth != null && auth.uid != null && auth.uid === $uid && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
               ".validate": "newData.hasChildren(['online', 'lastSeenAt', 'connectionState'])",
               "online": {
                 ".validate": "newData.isBoolean()"
               },
               "connectedAt": {
-                ".validate": "newData.isNumber() && newData.val() > 0"
+                ".validate": "newData.isNumber() && newData.val() > 0 && newData.val() <= now + 60000 && ((data.exists() && newData.val() === data.val()) || newData.val() >= now - 300000)"
               },
               "lastSeenAt": {
-                ".validate": "newData.isNumber() && newData.val() > 0"
+                ".validate": "newData.isNumber() && newData.val() >= now - 300000 && newData.val() <= now + 60000"
               },
               "connectionState": {
                 ".validate": "newData.isString() && (newData.val() === 'ONLINE' || newData.val() === 'OFFLINE')"
@@ -47,15 +47,15 @@
             }
           },
           "connectionStatus": {
-            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+            ".read": "auth != null && auth.uid != null && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
             "$uid": {
-              ".write": "auth != null && auth.uid === $uid && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && (!root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() || root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE') && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
+              ".write": "auth != null && auth.uid != null && auth.uid === $uid && auth.token.firebase.sign_in_provider != null && auth.token.firebase.sign_in_provider != '' && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/meta/status').val() === 'ACTIVE' && root.child('watch_party_rtdb/rooms/' + $roomId + '/playbackState').exists() && root.child('watch_party_rtdb/rooms/' + $roomId + '/members/' + auth.uid).val() === true",
               ".validate": "newData.hasChildren(['state', 'updatedAt'])",
               "state": {
                 ".validate": "newData.isString() && (newData.val() === 'ONLINE' || newData.val() === 'OFFLINE')"
               },
               "updatedAt": {
-                ".validate": "newData.isNumber() && newData.val() > 0"
+                ".validate": "newData.isNumber() && newData.val() >= now - 300000 && newData.val() <= now + 60000"
               },
               "$other": {
                 ".validate": false

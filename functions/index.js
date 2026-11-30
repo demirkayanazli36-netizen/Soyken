@@ -479,4 +479,5 @@ exports.leaveWatchPartyRoom = watchPartyEndpoints.leaveWatchPartyRoom;
 exports.closeWatchPartyRoom = watchPartyEndpoints.closeWatchPartyRoom;
 exports.sendPlaybackCommand = watchPartyEndpoints.sendPlaybackCommand;
 exports.sendWatchPartyMessage = watchPartyEndpoints.sendWatchPartyMessage;
+exports.reconcileWatchPartyCleanup = watchPartyEndpoints.reconcileWatchPartyCleanup;
 
