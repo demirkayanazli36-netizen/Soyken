@@ -1,6 +1,6 @@
 {
   "name": "soyken-play-billing-functions",
-  "description": "Soyken Play Google Play Billing Subscriptions V2 verification and RTDN webhook Cloud Functions",
+  "description": "Soyken Play Google Play Billing Subscriptions V2 verification, RTDN webhook, and Watch Party Cloud Functions",
   "version": "1.0.0",
   "private": true,
   "engines": {
@@ -8,11 +8,16 @@
   },
   "main": "index.js",
   "scripts": {
-    "deploy": "firebase deploy --only functions"
+    "deploy": "firebase deploy --only functions",
+    "test": "node --test playRtdn.test.js watchParty.test.js"
   },
   "dependencies": {
-    "firebase-admin": "^13.2.0",
-    "firebase-functions": "^6.3.2",
-    "googleapis": "^148.0.0"
+    "firebase-admin": "13.10.0",
+    "firebase-functions": "6.6.0",
+    "googleapis": "148.0.0"
+  },
+  "overrides": {
+    "@firebase/database-compat": "2.1.7",
+    "@firebase/database": "1.1.5"
   }
 }

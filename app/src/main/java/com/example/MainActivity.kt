@@ -83,6 +83,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -118,12 +119,14 @@ import com.example.ui.components.SUPPORT_REPORT_EMAIL
 import com.example.ui.components.ScheduleBottomSheet
 import com.example.ui.components.SoykenHeader
 import com.example.ui.components.VideoPlayer
+import com.example.ui.components.WatchPartyDialog
 import com.example.ui.components.dispatchIssueReportEmail
 import com.example.ui.components.openPlayStoreUpdatePage
 import com.example.ui.theme.SoykenGold
 import com.example.ui.theme.SoykenPlayTheme
 import com.example.ui.theme.ThemeMode
 import com.example.ui.viewmodel.MainViewModel
+import com.example.watchparty.WatchPartyViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -132,6 +135,7 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val watchPartyViewModel: WatchPartyViewModel by viewModels()
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -197,17 +201,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Defer silent sign-in & runtime permission dialog until after the initial
-                // ViewRootImpl frame settles so SurfaceSyncGroup never stalls during startup.
+                // Wait for the first Compose frame to render and settle before invoking
+                // CredentialManager silent sign-in so startup SurfaceSyncGroup never stalls.
+                // POST_NOTIFICATIONS is requested contextually when scheduling/enabling notifications.
                 LaunchedEffect(Unit) {
-                    delay(450L)
+                    withFrameNanos { }
+                    delay(1_500L)
                     viewModel.attemptSilentSignIn(this@MainActivity)
-                    delay(250L)
-                    ensureNotificationPermission()
                 }
 
                 SoykenPlayApp(
                     viewModel = viewModel,
+                    watchPartyViewModel = watchPartyViewModel,
                     onRequestPipMode = { enterAppPipMode() },
                     onEnsureNotificationPermission = ensureNotificationPermission,
                     onSignInWithGoogle = { viewModel.signInWithGoogle(this@MainActivity) },
@@ -233,6 +238,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private var wasInPipSession = false
+    private var lastSyncedPipState: Triple<Boolean, Boolean, Boolean>? = null
 
     override fun onResume() {
         super.onResume()
@@ -357,10 +363,21 @@ class MainActivity : ComponentActivity() {
 
     private fun syncPipParams(hasChannel: Boolean, isPlaying: Boolean, bgEnabled: Boolean) {
         if (!isPipSupportedOnDevice() || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        if (isFinishing || isDestroyed || window?.decorView?.isAttachedToWindow != true) return
-        runCatching {
-            buildPipParams(hasChannel, isPlaying, bgEnabled)?.let { params ->
-                setPictureInPictureParams(params)
+        val nextState = Triple(hasChannel, isPlaying, bgEnabled)
+        // Skip initial startup WMS sync when no channel is playing (PiP auto-enter is already off)
+        // and skip redundant syncs across onResume() when PiP state has not changed.
+        if (!hasChannel && lastSyncedPipState == null) return
+        if (nextState == lastSyncedPipState) return
+        val decorView = window?.decorView ?: return
+        if (isFinishing || isDestroyed || !decorView.isAttachedToWindow) return
+        lastSyncedPipState = nextState
+        // Post after the current frame's ViewRootImpl transaction finishes to avoid wmsSync stalls.
+        decorView.post {
+            if (isFinishing || isDestroyed || !decorView.isAttachedToWindow) return@post
+            runCatching {
+                buildPipParams(hasChannel, isPlaying, bgEnabled)?.let { params ->
+                    setPictureInPictureParams(params)
+                }
             }
         }
     }
@@ -397,6 +414,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun SoykenPlayApp(
     viewModel: MainViewModel,
+    watchPartyViewModel: WatchPartyViewModel? = null,
     onRequestPipMode: () -> Unit = {},
     onEnsureNotificationPermission: () -> Unit = {},
     onSignInWithGoogle: () -> Unit = {},
@@ -457,6 +475,8 @@ fun SoykenPlayApp(
     val playlistSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scheduleSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var isPrivacyPolicyOpen by remember { mutableStateOf(false) }
+    var isWatchPartyOpen by remember { mutableStateOf(false) }
+    val watchPartyUiState = watchPartyViewModel?.uiState?.collectAsStateWithLifecycle()?.value
 
     LaunchedEffect(activeReminderAlert?.programId) {
         if (activeReminderAlert != null) {
@@ -555,15 +575,24 @@ fun SoykenPlayApp(
                             },
                             onOpenImport = { viewModel.openImportDialog() },
                             onOpenPlaylists = { viewModel.openPlaylistManager() },
-                            onSendTestNotification = { viewModel.sendTestNotification() },
+                            onSendTestNotification = {
+                                onEnsureNotificationPermission()
+                                viewModel.sendTestNotification()
+                            },
                             isNotificationsEnabled = isNotificationsEnabled,
-                            onNotificationsEnabledChange = { viewModel.setNotificationsEnabled(it) },
+                            onNotificationsEnabledChange = { enabled ->
+                                if (enabled) {
+                                    onEnsureNotificationPermission()
+                                }
+                                viewModel.setNotificationsEnabled(enabled)
+                            },
                             isBackgroundPlayEnabled = isBackgroundPlayEnabled,
                             onBackgroundPlayChange = { viewModel.setBackgroundPlayEnabled(it) },
                             isTurboStreamEnabled = isTurboStreamEnabled,
                             onTurboStreamChange = { viewModel.setTurboStreamEnabled(it) },
                             isPremium = isPremium,
                             onOpenPremium = { viewModel.openPremiumDialog() },
+                            onOpenWatchParty = { isWatchPartyOpen = true },
                             onOpenPrivacyPolicy = { isPrivacyPolicyOpen = true },
                             onOpenReportIssue = {
                                 viewModel.openReportDialog(
@@ -1061,6 +1090,41 @@ fun SoykenPlayApp(
                 onPurchaseOffer = onPurchaseOffer,
                 onRestorePurchases = { viewModel.restoreAndVerifyPurchases() },
                 onRetryLoadOffers = { viewModel.reloadSubscriptionOffers() }
+            )
+        }
+
+        // Watch Party ("Birlikte İzle") Dialog
+        if (!isInPipMode && watchPartyViewModel != null && watchPartyUiState != null) {
+            WatchPartyDialog(
+                isOpen = isWatchPartyOpen,
+                state = watchPartyUiState,
+                isPremium = isPremium,
+                selectedChannel = playingChannel ?: channels.firstOrNull(),
+                onDismiss = { isWatchPartyOpen = false },
+                onSignInWithGoogle = onSignInWithGoogle,
+                onOpenPremium = { feature ->
+                    isWatchPartyOpen = false
+                    viewModel.openPremiumDialog(feature)
+                },
+                onCreateRoom = { channel ->
+                    watchPartyViewModel.createRoom(channel = channel)
+                },
+                onJoinRoom = { codeOrLink ->
+                    watchPartyViewModel.joinRoom(codeOrLink)
+                },
+                onLeaveRoom = { watchPartyViewModel.leaveRoom() },
+                onCloseRoom = { watchPartyViewModel.closeRoom() },
+                onSendPlaybackAction = { action, playing ->
+                    watchPartyViewModel.sendHostPlaybackCommand(
+                        action = action,
+                        playbackPositionMs = watchPartyUiState.playbackState?.playbackPosition ?: 0L,
+                        isPlaying = playing
+                    )
+                },
+                onRequestResync = { watchPartyViewModel.requestManualResync() },
+                onSendMessage = { text -> watchPartyViewModel.sendChatMessage(text) },
+                onClearError = { watchPartyViewModel.clearError() },
+                onClearNotice = { watchPartyViewModel.clearNotice() }
             )
         }
 

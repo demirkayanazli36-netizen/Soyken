@@ -52,24 +52,30 @@ service cloud.firestore {
             || request.auth.token.firebase.sign_in_provider != 'anonymous');
     }
 
-    function isWatchPartyMember(roomId) {
+    function isWatchPartyRoomActive(roomId) {
+      return isValidId(roomId)
+        && exists(/databases/$(database)/documents/watch_party_rooms/$(roomId))
+        && get(/databases/$(database)/documents/watch_party_rooms/$(roomId)).data.status == 'ACTIVE';
+    }
+
+    function isActiveWatchPartyMember(roomId) {
       return isNonAnonymousUser()
-        && isValidId(roomId)
+        && isWatchPartyRoomActive(roomId)
         && exists(/databases/$(database)/documents/watch_party_rooms/$(roomId)/participants/$(request.auth.uid));
     }
 
     match /watch_party_rooms/{roomId} {
-      allow get: if isWatchPartyMember(roomId);
+      allow get: if isActiveWatchPartyMember(roomId);
       allow list: if false;
       allow create, update, delete: if false;
 
       match /participants/{participantId} {
-        allow get, list: if isWatchPartyMember(roomId);
+        allow get, list: if isActiveWatchPartyMember(roomId);
         allow create, update, delete: if false;
       }
 
       match /messages/{messageId} {
-        allow get, list: if isWatchPartyMember(roomId);
+        allow get, list: if isActiveWatchPartyMember(roomId);
         allow create, update, delete: if false;
       }
     }

@@ -94,4 +94,10 @@ class PremiumGatePolicyTest {
         )
         assertFalse(staleCache.isEffectivelyPremium(now))
     }
+
+    @Test
+    fun watchPartyHostCreationRequiresActivePremium() {
+        assertFalse(PremiumGatePolicy.canHostWatchParty(false))
+        assertTrue(PremiumGatePolicy.canHostWatchParty(true))
+    }
 }

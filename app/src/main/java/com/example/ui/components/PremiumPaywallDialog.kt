@@ -31,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.HighQuality
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -856,4 +857,5 @@ private fun featureIcon(feature: PremiumFeature): ImageVector = when (feature) {
     PremiumFeature.TURBO_CACHE -> Icons.Default.Bolt
     PremiumFeature.BACKGROUND_MINI_PIP -> Icons.Default.PictureInPictureAlt
     PremiumFeature.UNLIMITED_REMINDERS -> Icons.Default.NotificationsActive
+    PremiumFeature.WATCH_PARTY_HOST -> Icons.Default.Groups
 }

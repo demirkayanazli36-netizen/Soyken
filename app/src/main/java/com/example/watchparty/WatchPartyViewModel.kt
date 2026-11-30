@@ -33,7 +33,8 @@ data class WatchPartyUiState(
     val notice: String? = null,
     val lastAppliedCommandSequence: Long = 0L,
     val pendingSyncDecision: WatchPartySyncDecision? = null,
-    val hostOnline: Boolean = true
+    val hostOnline: Boolean = true,
+    val hostPremiumExpired: Boolean = false
 ) {
     val isInRoom: Boolean
         get() = !activeRoomId.isNullOrBlank()
@@ -301,11 +302,19 @@ class WatchPartySessionController(
                                 current.lastAppliedCommandSequence,
                                 response.commandSequence
                             ),
+                            hostPremiumExpired = false,
                             error = null
                         )
                     }
                 }.onFailure { err ->
-                    _uiState.update { it.copy(error = mapThrowableToError(err)) }
+                    val mapped = mapThrowableToError(err)
+                    _uiState.update { current ->
+                        current.copy(
+                            hostPremiumExpired = current.hostPremiumExpired ||
+                                mapped is WatchPartyError.PremiumRequired,
+                            error = mapped
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -406,7 +415,10 @@ class WatchPartySessionController(
         firestoreRoomJobs += scope.launch {
             gateway.observeRoom(uid = uid, roomId = roomId)
                 .catch { err ->
-                    if (!isExitingRoom) {
+                    if (isExitingRoom) return@catch
+                    if (err is WatchPartyFirestorePermissionRevokedException) {
+                        clearActiveRoomState(notice = "Oda sahibi Birlikte İzle odasını kapattı.")
+                    } else {
                         logError("observeRoom failed", err)
                         _uiState.update { it.copy(error = mapThrowableToError(err)) }
                     }

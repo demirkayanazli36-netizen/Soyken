@@ -158,8 +158,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isTurboStreamEnabled: StateFlow<Boolean> = _isTurboStreamEnabled.asStateFlow()
 
     // Zero-trust Firebase Auth + Server-Verified Firestore Premium Entitlement
+    // Keep FirebaseAuth & Firestore cold initialization off the main thread so first-frame
+    // SurfaceSyncGroup transactions in MainActivity are never blocked during startup.
     val currentUser: StateFlow<BillingUser?> = subscriptionRepository.observeAuthUser()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, subscriptionRepository.currentUser())
+        .flowOn(Dispatchers.IO)
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     private val _verifiedOverrideStatus = MutableStateFlow<PremiumStatus?>(null)
 
@@ -169,6 +172,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 flowOf(PremiumStatus())
             } else {
                 subscriptionRepository.observeServerEntitlement(user.uid)
+                    .flowOn(Dispatchers.IO)
                     .catch { err ->
                         val fsErr = SubscriptionRepository.unwrapFirestoreException(err)
                         if (fsErr != null) {
@@ -434,7 +438,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppResumed() {
         if (currentUser.value != null) {
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.IO) {
                 retryPendingVerificationIfAny()
                 syncActivePurchasesWithServer(showNoPurchaseMessage = false)
             }

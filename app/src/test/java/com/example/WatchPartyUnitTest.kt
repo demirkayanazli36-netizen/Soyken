@@ -14,6 +14,7 @@ import com.example.watchparty.WatchPartyConnectionState
 import com.example.watchparty.WatchPartyContentDescriptor
 import com.example.watchparty.WatchPartyContentType
 import com.example.watchparty.WatchPartyError
+import com.example.watchparty.WatchPartyFirestorePermissionRevokedException
 import com.example.watchparty.WatchPartyGateway
 import com.example.watchparty.WatchPartyMessageValidator
 import com.example.watchparty.WatchPartyParticipant
@@ -464,6 +465,18 @@ class WatchPartyUnitTest {
         val notFoundEndpoint = WatchPartyApiClient.parseServerError(404, "")
         assertTrue(notFoundEndpoint is WatchPartyError.ServerError)
         assertNotEquals("", notFoundEndpoint.userMessage)
+
+        val premiumRequired = WatchPartyApiClient.parseServerError(
+            403,
+            """{"error":"PREMIUM_REQUIRED","reason":"ENTITLEMENT_EXPIRED"}"""
+        )
+        assertEquals(WatchPartyError.PremiumRequired, premiumRequired)
+
+        val entitlementFailed = WatchPartyApiClient.parseServerError(
+            503,
+            """{"error":"ENTITLEMENT_CHECK_FAILED"}"""
+        )
+        assertEquals(WatchPartyError.EntitlementCheckFailed, entitlementFailed)
     }
 
     // -------------------------------------------------------------------------
@@ -806,6 +819,107 @@ class WatchPartyUnitTest {
         }
     }
 
+    @Test
+    fun sessionController_firestorePermissionRevokedOnClosedRoomExitsCleanlyWithoutError() = runTest {
+        val controllerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val backend = SimulatedWatchPartyBackend()
+            val hostUser = WatchPartyAuthUser(uid = "host_1", displayName = "Host", email = "host@test.dev")
+            val guestUser = WatchPartyAuthUser(uid = "guest_1", displayName = "Guest", email = "guest@test.dev")
+
+            val hostGateway = FakeWatchPartyGateway(user = hostUser, backend = backend)
+            val guestGateway = FakeWatchPartyGateway(user = guestUser, backend = backend)
+
+            val hostController = WatchPartySessionController(
+                gateway = hostGateway,
+                scope = controllerScope,
+                logWarn = {},
+                logError = { _, _ -> }
+            )
+            val guestController = WatchPartySessionController(
+                gateway = guestGateway,
+                scope = controllerScope,
+                logWarn = {},
+                logError = { _, _ -> }
+            )
+
+            val movie = WatchPartyContentDescriptor(
+                contentId = "wp_vod_close_fs",
+                contentType = WatchPartyContentType.VOD,
+                title = "Avatar",
+                normalizedTitle = "avatar"
+            )
+            hostController.createRoom(content = movie, initialPositionMs = 0L, isPlaying = true)
+            advanceUntilIdle()
+            guestController.joinRoom(hostController.uiState.value.roomCode)
+            advanceUntilIdle()
+            assertTrue(guestController.uiState.value.isInRoom)
+
+            // Hardened firestore.rules denies reads once status transitions to CLOSED
+            guestGateway.simulateFirestorePermissionRevoked(backend.roomId)
+            advanceUntilIdle()
+
+            assertFalse(guestController.uiState.value.isInRoom)
+            assertNull(guestController.uiState.value.error)
+            assertEquals(0, guestController.activeFirestoreListenerCount())
+            assertEquals(0, guestController.activeRtdbListenerCount())
+            assertEquals(
+                "Oda sahibi Birlikte İzle odasını kapattı.",
+                guestController.uiState.value.notice
+            )
+        } finally {
+            controllerScope.cancel()
+        }
+    }
+
+    @Test
+    fun sessionController_hostLosingPremiumDisablesPlaybackFlagWhileKeepingCloseRoomWorking() = runTest {
+        val controllerScope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        try {
+            val backend = SimulatedWatchPartyBackend()
+            val hostUser = WatchPartyAuthUser(uid = "host_1", displayName = "Host", email = "host@test.dev")
+            val hostGateway = FakeWatchPartyGateway(user = hostUser, backend = backend)
+            val hostController = WatchPartySessionController(
+                gateway = hostGateway,
+                scope = controllerScope,
+                logWarn = {},
+                logError = { _, _ -> }
+            )
+
+            val movie = WatchPartyContentDescriptor(
+                contentId = "wp_vod_exp",
+                contentType = WatchPartyContentType.VOD,
+                title = "Tenet",
+                normalizedTitle = "tenet"
+            )
+            hostController.createRoom(content = movie, initialPositionMs = 0L, isPlaying = true)
+            advanceUntilIdle()
+            assertTrue(hostController.uiState.value.isHost)
+            assertFalse(hostController.uiState.value.hostPremiumExpired)
+
+            // Simulate backend rejecting playback command with PREMIUM_REQUIRED
+            hostGateway.failPlaybackWith = WatchPartyError.PremiumRequired
+            hostController.sendHostPlaybackCommand(
+                action = WatchPartyPlaybackAction.PAUSE,
+                playbackPositionMs = 5_000L,
+                isPlaying = false
+            )
+            advanceUntilIdle()
+
+            assertTrue(hostController.uiState.value.hostPremiumExpired)
+            assertEquals(WatchPartyError.PremiumRequired, hostController.uiState.value.error)
+
+            // Host MUST still be able to close their room cleanly
+            hostController.closeRoom()
+            advanceUntilIdle()
+            assertFalse(hostController.uiState.value.isInRoom)
+            assertFalse(hostController.uiState.value.hostPremiumExpired)
+            assertNull(hostController.uiState.value.error)
+        } finally {
+            controllerScope.cancel()
+        }
+    }
+
     private class SimulatedWatchPartyBackend {
         var roomId: String = "room_sim_1"
         var roomCode: String = "AB23CD"
@@ -832,13 +946,19 @@ class WatchPartyUnitTest {
         private val onBeforeCloseRoom: (Int) -> Unit = {}
     ) : WatchPartyGateway {
         var activeRtdbCounter: () -> Int = { 0 }
+        var failPlaybackWith: WatchPartyError? = null
 
         private val authFlow = MutableStateFlow<WatchPartyAuthUser?>(user)
         private val connectionStateFlow = MutableStateFlow(WatchPartyConnectionState.CONNECTED)
         private val permissionRevokedSignal = MutableSharedFlow<String>(extraBufferCapacity = 4)
+        private val firestorePermissionRevokedSignal = MutableSharedFlow<String>(extraBufferCapacity = 4)
 
         fun simulateRtdbPermissionRevoked(roomId: String) {
             permissionRevokedSignal.tryEmit(roomId)
+        }
+
+        fun simulateFirestorePermissionRevoked(roomId: String) {
+            firestorePermissionRevokedSignal.tryEmit(roomId)
         }
 
         fun emitConnectionState(state: WatchPartyConnectionState) {
@@ -938,6 +1058,7 @@ class WatchPartyUnitTest {
             liveOffsetMs: Long,
             content: WatchPartyContentDescriptor?
         ): Result<PlaybackCommandResponse> {
+            failPlaybackWith?.let { return Result.failure(it) }
             backend.commandSequence += 1L
             val prev = backend.playbackFlow.value
             val desc = content ?: prev?.toContentDescriptor() ?: WatchPartyContentDescriptor(
@@ -975,7 +1096,27 @@ class WatchPartyUnitTest {
         override suspend fun sendMessage(roomId: String, rawText: String): Result<SendMessageResponse> =
             Result.success(SendMessageResponse(messageId = "msg_1", serverTimestamp = backend.serverClockMs))
 
-        override fun observeRoom(uid: String, roomId: String): Flow<WatchPartyRoom?> = backend.roomFlow
+        override fun observeRoom(uid: String, roomId: String): Flow<WatchPartyRoom?> = callbackFlow {
+            val roomJob = launch {
+                backend.roomFlow.collect { trySend(it) }
+            }
+            val revokeJob = launch {
+                firestorePermissionRevokedSignal.collect { revokedRoomId ->
+                    if (revokedRoomId == roomId) {
+                        close(
+                            WatchPartyFirestorePermissionRevokedException(
+                                roomId = roomId,
+                                detail = "PERMISSION_DENIED"
+                            )
+                        )
+                    }
+                }
+            }
+            awaitClose {
+                roomJob.cancel()
+                revokeJob.cancel()
+            }
+        }
         override fun observeParticipants(uid: String, roomId: String): Flow<List<WatchPartyParticipant>> =
             backend.participantsFlow
         override fun observeMessages(uid: String, roomId: String): Flow<List<WatchPartyChatMessage>> =

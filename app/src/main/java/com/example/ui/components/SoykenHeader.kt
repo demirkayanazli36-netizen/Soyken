@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BrightnessAuto
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -120,6 +121,7 @@ fun SoykenHeader(
     onTurboStreamChange: (Boolean) -> Unit = {},
     isPremium: Boolean = false,
     onOpenPremium: () -> Unit = {},
+    onOpenWatchParty: () -> Unit = {},
     onOpenPrivacyPolicy: () -> Unit = {},
     onOpenReportIssue: () -> Unit = {},
     onOpenUpdateApp: (() -> Unit)? = null,
@@ -378,6 +380,41 @@ fun SoykenHeader(
                         },
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         modifier = Modifier.testTag("menu_premium_button")
+                    )
+
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(
+                                    text = "Birlikte İzle (Watch Party)",
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (isPremium) {
+                                        "Oda kur veya davet koduyla katıl"
+                                    } else {
+                                        "Davet koduyla ücretsiz katıl • Oda kurma PRO"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        leadingIcon = {
+                            MenuIconBadge(
+                                icon = Icons.Default.Groups,
+                                isSubtleBrandAccent = true
+                            )
+                        },
+                        onClick = {
+                            isMenuExpanded = false
+                            onOpenWatchParty()
+                        },
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.testTag("menu_watch_party_button")
                     )
 
                     HorizontalDivider(

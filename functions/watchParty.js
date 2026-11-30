@@ -27,6 +27,7 @@ const WATCH_PARTY_CONFIG = Object.freeze({
   SUBCOLLECTION_MESSAGES: 'messages',
   RTDB_ROOT: 'watch_party_rtdb',
   RTDB_ROOMS: 'rooms',
+  SUBSCRIPTION_PRODUCT_ID: 'soyken_premium',
 });
 
 const ALLOWED_CONTENT_TYPES = new Set(['LIVE_TV', 'VOD']);
@@ -36,7 +37,12 @@ const ALLOWED_ACTIONS = new Set([
   'SEEK',
   'RESUME',
   'CONTENT_CHANGE',
-  'LEAVE_ROOM',
+]);
+const ALLOWED_BASE_PLANS = new Set(['monthly', 'yearly']);
+const ENTITLED_SUBSCRIPTION_STATES = new Set([
+  'SUBSCRIPTION_STATE_ACTIVE',
+  'SUBSCRIPTION_STATE_IN_GRACE_PERIOD',
+  'SUBSCRIPTION_STATE_CANCELED',
 ]);
 const FORBIDDEN_URL_REGEX = /https?:\/\/|rtsp:\/\/|rtmp:\/\//i;
 const SAFE_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
@@ -82,10 +88,84 @@ function sanitizeDisplayName(rawName, decodedToken) {
     (typeof decodedToken?.name === 'string' && decodedToken.name.trim()) ||
     (typeof decodedToken?.email === 'string' && decodedToken.email.split('@')[0]) ||
     'İzleyici';
-  return candidate
-    .replace(/[\u0000-\u001F\u007F]/g, '')
-    .trim()
-    .slice(0, WATCH_PARTY_CONFIG.MAX_DISPLAY_NAME_LENGTH) || 'İzleyici';
+  return (
+    candidate
+      .replace(/[\u0000-\u001F\u007F]/g, '')
+      .trim()
+      .slice(0, WATCH_PARTY_CONFIG.MAX_DISPLAY_NAME_LENGTH) || 'İzleyici'
+  );
+}
+
+/**
+ * Pure server-side evaluator for Soyken Premium entitlement documents written by
+ * `verifyPlaySubscription` and `playRtdnWebhook` at `users/{uid}/entitlements/premium`.
+ *
+ * Security invariants:
+ * - Requires `active === true`, `productId === 'soyken_premium'`, an entitled V2 state
+ *   (`ACTIVE`, `IN_GRACE_PERIOD`, or unexpired `CANCELED`), valid basePlanId (`monthly`/`yearly`),
+ *   and a strictly future `expiryTimeMillis > nowMs`.
+ * - Missing, false, expired, or unrecognized product/plan records are denied.
+ */
+function evaluatePremiumEntitlement(entitlementData, nowMs = Date.now()) {
+  if (!entitlementData || typeof entitlementData !== 'object') {
+    return { entitled: false, reason: 'ENTITLEMENT_MISSING' };
+  }
+  if (entitlementData.active !== true) {
+    return { entitled: false, reason: 'ENTITLEMENT_INACTIVE' };
+  }
+  if (entitlementData.productId !== WATCH_PARTY_CONFIG.SUBSCRIPTION_PRODUCT_ID) {
+    return { entitled: false, reason: 'PRODUCT_MISMATCH' };
+  }
+  const basePlanId =
+    typeof entitlementData.basePlanId === 'string' ? entitlementData.basePlanId.trim() : '';
+  if (!ALLOWED_BASE_PLANS.has(basePlanId)) {
+    return { entitled: false, reason: 'INVALID_BASE_PLAN' };
+  }
+  const subscriptionState =
+    typeof entitlementData.subscriptionState === 'string'
+      ? entitlementData.subscriptionState.trim()
+      : '';
+  if (!ENTITLED_SUBSCRIPTION_STATES.has(subscriptionState)) {
+    return { entitled: false, reason: 'STATE_NOT_ENTITLED' };
+  }
+  const expiryTimeMillis = Number(entitlementData.expiryTimeMillis || 0);
+  if (!Number.isFinite(expiryTimeMillis) || expiryTimeMillis <= nowMs) {
+    return { entitled: false, reason: 'ENTITLEMENT_EXPIRED' };
+  }
+  return {
+    entitled: true,
+    reason: 'ACTIVE_PREMIUM',
+    basePlanId,
+    subscriptionState,
+    expiryTimeMillis,
+  };
+}
+
+/**
+ * Retains only the newest `maxRetained` synchronization events ordered by `commandSequence`.
+ * Executed atomically inside RTDB playback transactions so pruning is never fire-and-forget
+ * and never writes into a concurrently closed room.
+ */
+function pruneSyncEventsMap(eventsMap, maxRetained = WATCH_PARTY_CONFIG.MAX_SYNC_EVENTS_RETAINED) {
+  if (!eventsMap || typeof eventsMap !== 'object') {
+    return {};
+  }
+  const entries = Object.entries(eventsMap);
+  if (entries.length <= maxRetained) {
+    return { ...eventsMap };
+  }
+  entries.sort((a, b) => {
+    const seqA = Number(a[1]?.commandSequence || 0);
+    const seqB = Number(b[1]?.commandSequence || 0);
+    if (seqA !== seqB) return seqA - seqB;
+    return a[0].localeCompare(b[0]);
+  });
+  const kept = entries.slice(entries.length - maxRetained);
+  const pruned = {};
+  for (const [key, value] of kept) {
+    pruned[key] = value;
+  }
+  return pruned;
 }
 
 /**
@@ -239,6 +319,7 @@ function createWatchPartyHandlers({
   fieldValue = null,
   getRtdbOverride = null,
   loggerOverride = null,
+  clockMs = () => Date.now(),
 }) {
   const FieldValue = fieldValue || require('firebase-admin/firestore').FieldValue;
   const logger = loggerOverride || require('firebase-functions/logger');
@@ -259,6 +340,56 @@ function createWatchPartyHandlers({
       .ref(WATCH_PARTY_CONFIG.RTDB_ROOT)
       .child(WATCH_PARTY_CONFIG.RTDB_ROOMS)
       .child(roomId);
+  }
+
+  /**
+   * Authoritative server-side Premium check against `users/{uid}/entitlements/premium`.
+   * Distinguishes Firestore read errors (`503 ENTITLEMENT_CHECK_FAILED`) from genuine
+   * non-Premium users (`403 PREMIUM_REQUIRED`) so transient backend errors never falsely
+   * tell Premium subscribers they lack a subscription.
+   */
+  async function requireActivePremium(uid, res, actionLabel) {
+    let entitlementSnap;
+    try {
+      entitlementSnap = await db
+        .collection('users')
+        .doc(uid)
+        .collection('entitlements')
+        .doc('premium')
+        .get();
+    } catch (readErr) {
+      logger.error('WatchParty failed to read Premium entitlement from Firestore', {
+        uid,
+        action: actionLabel,
+        message: readErr?.message || String(readErr),
+      });
+      res.status(503).json({
+        error: 'ENTITLEMENT_CHECK_FAILED',
+        message: 'Abonelik durumunuz şu anda doğrulanamadı. Lütfen birkaç saniye sonra tekrar deneyin.',
+      });
+      return null;
+    }
+
+    const evaluation = evaluatePremiumEntitlement(
+      entitlementSnap.exists ? entitlementSnap.data() : null,
+      clockMs(),
+    );
+    if (!evaluation.entitled) {
+      logger.info('WatchParty denied action due to missing/inactive Premium entitlement', {
+        uid,
+        action: actionLabel,
+        reason: evaluation.reason,
+      });
+      res.status(403).json({
+        error: 'PREMIUM_REQUIRED',
+        reason: evaluation.reason,
+        message:
+          'Birlikte İzle odası oluşturmak ve oynatmayı yönetmek için aktif Soyken Premium aboneliği gereklidir.',
+      });
+      return null;
+    }
+
+    return evaluation;
   }
 
   async function verifyRequestAuthAndAppCheck(req, res) {
@@ -338,7 +469,7 @@ function createWatchPartyHandlers({
 
   async function enforceRateLimit(limitKey, options) {
     const ref = db.collection(WATCH_PARTY_CONFIG.COLLECTION_RATE_LIMITS).doc(limitKey);
-    const nowMs = Date.now();
+    const nowMs = clockMs();
     return db.runTransaction(async (tx) => {
       const snap = await tx.get(ref);
       const result = evaluateRateLimitWindow({
@@ -365,7 +496,7 @@ function createWatchPartyHandlers({
     const snap = await ref.get();
     if (!snap.exists) return { locked: false, retryAfterMs: 0 };
     const lockedUntilMs = Number(snap.data()?.lockedUntilMs || 0);
-    const nowMs = Date.now();
+    const nowMs = clockMs();
     if (lockedUntilMs > nowMs) {
       return { locked: true, retryAfterMs: lockedUntilMs - nowMs };
     }
@@ -387,11 +518,36 @@ function createWatchPartyHandlers({
     await ref.delete().catch(() => {});
   }
 
+  async function rollbackNewMemberFromFirestore(roomId, uid) {
+    const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
+    const participantRef = roomRef
+      .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
+      .doc(uid);
+
+    await db.runTransaction(async (tx) => {
+      const [roomSnap, memberSnap] = await Promise.all([
+        tx.get(roomRef),
+        tx.get(participantRef),
+      ]);
+      if (!memberSnap.exists) return;
+      tx.delete(participantRef);
+      if (roomSnap.exists) {
+        const currentCount = Number(roomSnap.data()?.participantCount || 0);
+        tx.update(roomRef, {
+          participantCount: Math.max(0, currentCount - 1),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    });
+  }
+
   /**
    * 1. POST /createWatchPartyRoom
-   * Creates a private room (max 10 participants) with a collision-checked 6-char room code,
-   * writes Firestore room/participant/code docs atomically, and mirrors membership & initial
-   * playbackState to RTDB (with Firestore rollback if the RTDB write fails).
+   * Premium-host-only room creation.
+   * Verifies server-side Premium entitlement BEFORE any Firestore/RTDB mutation,
+   * allocates a collision-checked 6-char room code, writes Firestore room/participant/code
+   * atomically, and mirrors active metadata, membership & initial playbackState to RTDB
+   * (with transactional Firestore rollback & best-effort RTDB cleanup if RTDB init fails).
    */
   const createWatchPartyRoomHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
@@ -408,6 +564,9 @@ function createWatchPartyHandlers({
 
     try {
       const uid = decoded.uid;
+      const entitlement = await requireActivePremium(uid, res, 'createWatchPartyRoom');
+      if (!entitlement) return;
+
       const body = req.body && typeof req.body === 'object' ? req.body : {};
 
       const rate = await enforceRateLimit(`create_${uid}`, {
@@ -466,6 +625,7 @@ function createWatchPartyHandlers({
             categoryHint: content.categoryHint,
             maxParticipants: WATCH_PARTY_CONFIG.MAX_PARTICIPANTS,
             participantCount: 1,
+            lastCommandSequence: 1,
             createdAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           });
@@ -503,13 +663,18 @@ function createWatchPartyHandlers({
         return;
       }
 
-      const serverTimestamp = Date.now();
+      const serverTimestamp = clockMs();
       const initialAction = isPlaying ? 'PLAY' : 'PAUSE';
       const roomRtdbRef = rtdbRoomRef(rtdb, createdRoomId);
       const initialEventRef = roomRtdbRef.child('synchronizationEvents').push();
 
       try {
         await roomRtdbRef.set({
+          meta: {
+            status: 'ACTIVE',
+            hostId: uid,
+            createdAt: serverTimestamp,
+          },
           members: { [uid]: true },
           playbackState: {
             roomId: createdRoomId,
@@ -550,6 +715,7 @@ function createWatchPartyHandlers({
           uid,
           message: rtdbErr?.message || String(rtdbErr),
         });
+        await roomRtdbRef.remove().catch(() => {});
         try {
           const rollbackRoomRef = db
             .collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS)
@@ -596,6 +762,7 @@ function createWatchPartyHandlers({
       logger.info('WatchParty room created', {
         roomId: createdRoomId,
         hostId: uid,
+        basePlanId: entitlement.basePlanId,
         contentType: content.contentType,
       });
 
@@ -620,8 +787,11 @@ function createWatchPartyHandlers({
 
   /**
    * 2. POST /joinWatchPartyRoom
+   * Open to BOTH Free and Premium authenticated non-anonymous users.
    * Validates 6-char room code, enforces brute-force lockout and 10-participant capacity,
-   * adds member to Firestore participants subcollection, and mirrors membership to RTDB.
+   * adds member atomically in Firestore, and mirrors membership into RTDB via a
+   * non-resurrecting transaction (with Firestore rollback if room closed concurrently
+   * or if RTDB fails).
    */
   const joinWatchPartyRoomHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
@@ -706,6 +876,7 @@ function createWatchPartyHandlers({
             status: 'OK',
             roomId,
             roomData,
+            wasExistingMember: true,
             role: existingMember.data()?.role || (roomData.hostId === uid ? 'HOST' : 'MEMBER'),
             participantCount: Number(roomData.participantCount || 1),
           };
@@ -736,6 +907,7 @@ function createWatchPartyHandlers({
           status: 'OK',
           roomId,
           roomData,
+          wasExistingMember: false,
           role: 'MEMBER',
           participantCount: nextCount,
         };
@@ -773,9 +945,69 @@ function createWatchPartyHandlers({
         return;
       }
 
+      // Mirror verified membership into RTDB via a non-resurrecting transaction so
+      // a late join can NEVER resurrect a room closed/deleted concurrently.
+      const roomRtdb = rtdbRoomRef(rtdb, txOutcome.roomId);
+      let rtdbTx;
+      try {
+        rtdbTx = await roomRtdb.transaction((current) => {
+          if (
+            !current ||
+            typeof current !== 'object' ||
+            !current.playbackState ||
+            (current.meta && current.meta.status && current.meta.status !== 'ACTIVE')
+          ) {
+            return; // Abort: room was closed/removed concurrently
+          }
+          const members =
+            current.members && typeof current.members === 'object'
+              ? { ...current.members }
+              : {};
+          members[uid] = true;
+          return {
+            ...current,
+            members,
+          };
+        });
+      } catch (rtdbErr) {
+        logger.error('joinWatchPartyRoom RTDB membership mirror failed; compensating Firestore', {
+          roomId: txOutcome.roomId,
+          uid,
+          wasExistingMember: txOutcome.wasExistingMember,
+          message: rtdbErr?.message || String(rtdbErr),
+        });
+        if (!txOutcome.wasExistingMember) {
+          try {
+            await rollbackNewMemberFromFirestore(txOutcome.roomId, uid);
+          } catch (rollbackErr) {
+            logger.error('joinWatchPartyRoom Firestore compensation failed', {
+              roomId: txOutcome.roomId,
+              uid,
+              message: rollbackErr?.message || String(rollbackErr),
+            });
+          }
+        }
+        throw rtdbErr;
+      }
+
+      if (!rtdbTx || !rtdbTx.committed) {
+        if (!txOutcome.wasExistingMember) {
+          await rollbackNewMemberFromFirestore(txOutcome.roomId, uid).catch((rollbackErr) => {
+            logger.error('joinWatchPartyRoom closed-room Firestore compensation failed', {
+              roomId: txOutcome.roomId,
+              uid,
+              message: rollbackErr?.message || String(rollbackErr),
+            });
+          });
+        }
+        res.status(410).json({
+          error: 'ROOM_CLOSED',
+          message: 'Bu Birlikte İzle odası kapatılmış.',
+        });
+        return;
+      }
+
       await clearJoinFailures(uid);
-      // Mirror verified room membership into RTDB for RTDB Security Rules authorization
-      await rtdbRoomRef(rtdb, txOutcome.roomId).child('members').child(uid).set(true);
 
       const roomData = txOutcome.roomData;
       res.status(200).json({
@@ -805,9 +1037,11 @@ function createWatchPartyHandlers({
 
   /**
    * 3. POST /leaveWatchPartyRoom
-   * Strictly verifies active membership or host ownership before modifying Firestore/RTDB.
-   * Non-members receive 403 NOT_ROOM_MEMBER without any Firestore or RTDB mutation.
-   * If caller is host or last participant, closes the room cleanly and releases the room code.
+   * Open to active members and hosts (even if host's Premium has expired).
+   * Strictly verifies active membership, host ownership, or a pending RTDB cleanup retry
+   * before mutating Firestore/RTDB. Non-members receive 403 NOT_ROOM_MEMBER with ZERO writes.
+   * Guards room code deletion with `codeSnap.data()?.roomId === roomId` so a reused code
+   * owned by a newer room is never deleted.
    */
   const leaveWatchPartyRoomHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
@@ -830,27 +1064,44 @@ function createWatchPartyHandlers({
         .doc(uid);
 
       const outcome = await db.runTransaction(async (tx) => {
-        const roomSnap = await tx.get(roomRef);
+        const [roomSnap, memberSnap] = await Promise.all([
+          tx.get(roomRef),
+          tx.get(participantRef),
+        ]);
         if (!roomSnap.exists) {
-          return { status: 'NOT_FOUND', roomClosed: false, roomCode: null };
+          return { status: 'NOT_FOUND', roomClosed: false, roomCode: null, isCleanupRetry: false };
         }
 
         const roomData = roomSnap.data();
-        const memberSnap = await tx.get(participantRef);
         const isHost = roomData.hostId === uid;
+        const pendingCleanupMap =
+          roomData.rtdbCleanupPending && typeof roomData.rtdbCleanupPending === 'object'
+            ? roomData.rtdbCleanupPending
+            : {};
+        const hasPendingCleanup = pendingCleanupMap[uid] === true;
 
-        if (!memberSnap.exists && !isHost) {
-          return { status: 'NOT_MEMBER', roomClosed: false, roomCode: null };
+        if (!memberSnap.exists && !isHost && !hasPendingCleanup) {
+          return { status: 'NOT_MEMBER', roomClosed: false, roomCode: null, isCleanupRetry: false };
         }
 
         const currentCount = Number(roomData.participantCount || 0);
         const nextCount = memberSnap.exists ? Math.max(0, currentCount - 1) : currentCount;
+        const shouldClose = isHost || nextCount === 0 || roomData.status === 'CLOSED';
+
+        // Read code document BEFORE any writes so we only delete if still owned by this roomId
+        let codeRef = null;
+        let codeSnap = null;
+        if (shouldClose && roomData.roomCode) {
+          codeRef = db
+            .collection(WATCH_PARTY_CONFIG.COLLECTION_ROOM_CODES)
+            .doc(roomData.roomCode);
+          codeSnap = await tx.get(codeRef);
+        }
 
         if (memberSnap.exists) {
           tx.delete(participantRef);
         }
 
-        const shouldClose = isHost || nextCount === 0;
         if (shouldClose && roomData.status === 'ACTIVE') {
           tx.update(roomRef, {
             status: 'CLOSED',
@@ -858,20 +1109,23 @@ function createWatchPartyHandlers({
             closedAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           });
-          if (roomData.roomCode) {
-            const codeRef = db
-              .collection(WATCH_PARTY_CONFIG.COLLECTION_ROOM_CODES)
-              .doc(roomData.roomCode);
-            tx.delete(codeRef);
-          }
-        } else if (roomData.status === 'ACTIVE') {
+        } else if (roomData.status === 'ACTIVE' && memberSnap.exists) {
           tx.update(roomRef, {
             participantCount: nextCount,
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
 
-        return { status: 'OK', roomClosed: shouldClose, roomCode: roomData.roomCode || null };
+        if (codeRef && codeSnap && codeSnap.exists && codeSnap.data()?.roomId === roomId) {
+          tx.delete(codeRef);
+        }
+
+        return {
+          status: 'OK',
+          roomClosed: shouldClose,
+          roomCode: roomData.roomCode || null,
+          isCleanupRetry: !memberSnap.exists && hasPendingCleanup,
+        };
       });
 
       if (outcome.status === 'NOT_FOUND') {
@@ -892,14 +1146,46 @@ function createWatchPartyHandlers({
 
       if (rtdb) {
         const roomRtdb = rtdbRoomRef(rtdb, roomId);
-        if (outcome.roomClosed) {
-          await roomRtdb.remove();
-        } else {
-          await roomRtdb.update({
-            [`members/${uid}`]: null,
-            [`presence/${uid}`]: null,
-            [`connectionStatus/${uid}`]: null,
+        try {
+          if (outcome.roomClosed) {
+            await roomRtdb.remove();
+          } else {
+            await roomRtdb.update({
+              [`members/${uid}`]: null,
+              [`presence/${uid}`]: null,
+              [`connectionStatus/${uid}`]: null,
+            });
+          }
+          if (outcome.isCleanupRetry) {
+            await db.runTransaction(async (tx) => {
+              const latest = await tx.get(roomRef);
+              if (!latest.exists) return;
+              const pending = { ...(latest.data()?.rtdbCleanupPending || {}) };
+              delete pending[uid];
+              tx.update(roomRef, {
+                rtdbCleanupPending: pending,
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            }).catch(() => {});
+          }
+        } catch (rtdbErr) {
+          logger.error('leaveWatchPartyRoom RTDB cleanup failed; marking retryable cleanup', {
+            roomId,
+            uid,
+            roomClosed: outcome.roomClosed,
+            message: rtdbErr?.message || String(rtdbErr),
           });
+          await db.runTransaction(async (tx) => {
+            const latest = await tx.get(roomRef);
+            if (!latest.exists) return;
+            const pending = { ...(latest.data()?.rtdbCleanupPending || {}) };
+            pending[uid] = true;
+            tx.update(roomRef, {
+              rtdbCleanupPending: pending,
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          }).catch(() => {});
+          throw rtdbErr;
         }
       }
 
@@ -918,7 +1204,9 @@ function createWatchPartyHandlers({
 
   /**
    * 4. POST /closeWatchPartyRoom
-   * Host-only endpoint that terminates the room, releases the room code, and wipes RTDB state.
+   * Host-only idempotent endpoint that terminates the room, safely releases the room code
+   * (only if still owned by this `roomId`), and wipes RTDB state.
+   * Allowed even if the host's Premium subscription has expired.
    */
   const closeWatchPartyRoomHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
@@ -942,19 +1230,30 @@ function createWatchPartyHandlers({
         const roomData = roomSnap.data();
         if (roomData.hostId !== uid) return { status: 'FORBIDDEN' };
 
-        tx.update(roomRef, {
-          status: 'CLOSED',
-          closedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-
+        const alreadyClosed = roomData.status === 'CLOSED';
+        let codeRef = null;
+        let codeSnap = null;
         if (roomData.roomCode) {
-          const codeRef = db
+          codeRef = db
             .collection(WATCH_PARTY_CONFIG.COLLECTION_ROOM_CODES)
             .doc(roomData.roomCode);
+          codeSnap = await tx.get(codeRef);
+        }
+
+        if (!alreadyClosed) {
+          tx.update(roomRef, {
+            status: 'CLOSED',
+            closedAt: FieldValue.serverTimestamp(),
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        // Guard code deletion so a reused code belonging to a newer room is NEVER deleted
+        if (codeRef && codeSnap && codeSnap.exists && codeSnap.data()?.roomId === roomId) {
           tx.delete(codeRef);
         }
-        return { status: 'OK' };
+
+        return { status: 'OK', alreadyClosed };
       });
 
       if (outcome.status === 'NOT_FOUND') {
@@ -973,7 +1272,7 @@ function createWatchPartyHandlers({
         await rtdbRoomRef(rtdb, roomId).remove();
       }
 
-      res.status(200).json({ ok: true });
+      res.status(200).json({ ok: true, alreadyClosed: outcome.alreadyClosed });
     } catch (err) {
       logger.error('closeWatchPartyRoom failed', {
         uid: decoded.uid,
@@ -988,9 +1287,11 @@ function createWatchPartyHandlers({
 
   /**
    * 5. POST /sendPlaybackCommand
-   * Strictly host-only playback command writer.
-   * Atomically increments `commandSequence` in RTDB `playbackState`, stamps serverTimestamp,
-   * appends an event to `synchronizationEvents`, and updates Firestore metadata on CONTENT_CHANGE.
+   * Strictly host-only AND active-Premium-only playback command writer.
+   * Atomically verifies room existence/active state inside RTDB transaction (never
+   * resurrecting a closed room), increments `commandSequence`, appends & prunes
+   * `synchronizationEvents` atomically, and applies monotonic transactional Firestore
+   * updates on `CONTENT_CHANGE`.
    */
   const sendPlaybackCommandHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
@@ -1017,18 +1318,6 @@ function createWatchPartyHandlers({
         return;
       }
 
-      const rate = await enforceRateLimit(`cmd_${uid}_${roomId}`, {
-        windowMs: 15 * 1000,
-        maxRequests: WATCH_PARTY_CONFIG.MAX_COMMANDS_PER_15SEC,
-      });
-      if (!rate.allowed) {
-        res.status(429).json({
-          error: 'RATE_LIMITED',
-          retryAfterMs: rate.retryAfterMs,
-        });
-        return;
-      }
-
       const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
       const roomSnap = await roomRef.get();
       if (!roomSnap.exists) {
@@ -1044,6 +1333,22 @@ function createWatchPartyHandlers({
         res.status(403).json({
           error: 'FORBIDDEN_HOST_ONLY',
           message: 'Oynatma kontrolü yalnızca oda sahibine aittir.',
+        });
+        return;
+      }
+
+      // Host must still hold server-verified active Premium to issue playback commands
+      const entitlement = await requireActivePremium(uid, res, 'sendPlaybackCommand');
+      if (!entitlement) return;
+
+      const rate = await enforceRateLimit(`cmd_${uid}_${roomId}`, {
+        windowMs: 15 * 1000,
+        maxRequests: WATCH_PARTY_CONFIG.MAX_COMMANDS_PER_15SEC,
+      });
+      if (!rate.allowed) {
+        res.status(429).json({
+          error: 'RATE_LIMITED',
+          retryAfterMs: rate.retryAfterMs,
         });
         return;
       }
@@ -1075,14 +1380,27 @@ function createWatchPartyHandlers({
             ? true
             : Boolean(body.isPlaying);
       const playbackSpeed = clampPlaybackSpeed(body.playbackSpeed ?? 1.0);
-      const serverTimestamp = Date.now();
+      const serverTimestamp = clockMs();
 
       const roomRtdb = rtdbRoomRef(rtdb, roomId);
-      const playbackRef = roomRtdb.child('playbackState');
+      const eventKey = roomRtdb.child('synchronizationEvents').push().key;
 
-      const txResult = await playbackRef.transaction((current) => {
-        const prevSeq = Number(current?.commandSequence || 0);
-        return {
+      const txResult = await roomRtdb.transaction((current) => {
+        if (
+          !current ||
+          typeof current !== 'object' ||
+          !current.playbackState ||
+          (current.meta && current.meta.status && current.meta.status !== 'ACTIVE') ||
+          !current.members ||
+          current.members[uid] !== true
+        ) {
+          return; // Abort: room closed/removed concurrently — NEVER resurrect!
+        }
+
+        const prevSeq = Number(current.playbackState.commandSequence || 0);
+        const nextSeq = prevSeq + 1;
+
+        const nextPlaybackState = {
           roomId,
           contentId: nextContent.contentId,
           contentType: nextContent.contentType,
@@ -1095,57 +1413,72 @@ function createWatchPartyHandlers({
           playbackSpeed,
           serverTimestamp,
           liveOffset,
-          commandSequence: prevSeq + 1,
+          commandSequence: nextSeq,
           hostId: uid,
           action,
         };
-      });
 
-      const finalState = txResult.snapshot.val();
-      const commandSequence = Number(finalState?.commandSequence || 1);
-
-      const eventsRef = roomRtdb.child('synchronizationEvents');
-      await eventsRef.push({
-        roomId,
-        action,
-        commandSequence,
-        actorUid: uid,
-        targetPositionMs: playbackPosition,
-        liveOffsetMs: liveOffset,
-        playbackSpeed,
-        contentId: nextContent.contentId,
-        contentTitle: nextContent.contentTitle,
-        serverTimestamp,
-      });
-
-      // Prune old sync events best-effort so RTDB node stays small
-      eventsRef
-        .orderByChild('commandSequence')
-        .once('value')
-        .then((snap) => {
-          const total = snap.numChildren();
-          if (total <= WATCH_PARTY_CONFIG.MAX_SYNC_EVENTS_RETAINED) return null;
-          const updates = {};
-          let toDelete = total - WATCH_PARTY_CONFIG.MAX_SYNC_EVENTS_RETAINED;
-          snap.forEach((child) => {
-            if (toDelete > 0) {
-              updates[child.key] = null;
-              toDelete -= 1;
-            }
-          });
-          return eventsRef.update(updates);
-        })
-        .catch(() => {});
-
-      if (action === 'CONTENT_CHANGE') {
-        await roomRef.update({
+        const rawEvents =
+          current.synchronizationEvents && typeof current.synchronizationEvents === 'object'
+            ? { ...current.synchronizationEvents }
+            : {};
+        rawEvents[eventKey] = {
+          roomId,
+          action,
+          commandSequence: nextSeq,
+          actorUid: uid,
+          targetPositionMs: playbackPosition,
+          liveOffsetMs: liveOffset,
+          playbackSpeed,
           contentId: nextContent.contentId,
-          contentType: nextContent.contentType,
           contentTitle: nextContent.contentTitle,
-          normalizedTitle: nextContent.normalizedTitle,
-          tvgId: nextContent.tvgId,
-          categoryHint: nextContent.categoryHint,
-          updatedAt: FieldValue.serverTimestamp(),
+          serverTimestamp,
+        };
+
+        const prunedEvents = pruneSyncEventsMap(
+          rawEvents,
+          WATCH_PARTY_CONFIG.MAX_SYNC_EVENTS_RETAINED,
+        );
+
+        return {
+          ...current,
+          playbackState: nextPlaybackState,
+          synchronizationEvents: prunedEvents,
+        };
+      });
+
+      if (!txResult || !txResult.committed) {
+        res.status(410).json({
+          error: 'ROOM_CLOSED',
+          message: 'Bu Birlikte İzle odası kapatılmış.',
+        });
+        return;
+      }
+
+      const finalRoomState = txResult.snapshot.val();
+      const commandSequence = Number(finalRoomState?.playbackState?.commandSequence || 1);
+
+      // Monotonic Firestore metadata update so a slower earlier CONTENT_CHANGE
+      // can NEVER overwrite a newer content change or mutate a closed room.
+      if (action === 'CONTENT_CHANGE') {
+        await db.runTransaction(async (tx) => {
+          const latestSnap = await tx.get(roomRef);
+          if (!latestSnap.exists) return;
+          const latestData = latestSnap.data();
+          if (latestData.status !== 'ACTIVE' || latestData.hostId !== uid) return;
+          const latestSeq = Number(latestData.lastCommandSequence || 0);
+          if (commandSequence <= latestSeq) return;
+
+          tx.update(roomRef, {
+            contentId: nextContent.contentId,
+            contentType: nextContent.contentType,
+            contentTitle: nextContent.contentTitle,
+            normalizedTitle: nextContent.normalizedTitle,
+            tvgId: nextContent.tvgId,
+            categoryHint: nextContent.categoryHint,
+            lastCommandSequence: commandSequence,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
         });
       }
 
@@ -1168,7 +1501,9 @@ function createWatchPartyHandlers({
 
   /**
    * 6. POST /sendWatchPartyMessage
-   * Verified member-only live chat writer with sanitization and rate limiting.
+   * Verified member-only live chat writer (open to both Free and Premium members).
+   * Atomically checks room ACTIVE status & membership inside a Firestore transaction
+   * before writing the chat message so concurrent leave/close cannot race a stale write.
    */
   const sendWatchPartyMessageHandler = async (req, res) => {
     const decoded = await verifyRequestAuthAndAppCheck(req, res);
@@ -1211,21 +1546,50 @@ function createWatchPartyHandlers({
       const participantRef = roomRef
         .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
         .doc(uid);
+      const msgRef = roomRef.collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_MESSAGES).doc();
+      const serverTimestamp = clockMs();
 
-      const [roomSnap, participantSnap] = await Promise.all([
-        roomRef.get(),
-        participantRef.get(),
-      ]);
+      const txOutcome = await db.runTransaction(async (tx) => {
+        const [roomSnap, participantSnap] = await Promise.all([
+          tx.get(roomRef),
+          tx.get(participantRef),
+        ]);
 
-      if (!roomSnap.exists) {
+        if (!roomSnap.exists) {
+          return { status: 'NOT_FOUND' };
+        }
+        if (roomSnap.data()?.status !== 'ACTIVE') {
+          return { status: 'CLOSED' };
+        }
+        if (!participantSnap.exists) {
+          return { status: 'NOT_MEMBER' };
+        }
+
+        const participant = participantSnap.data() || {};
+        const senderName = sanitizeDisplayName(participant.displayName, decoded);
+        const senderRole = participant.role === 'HOST' ? 'HOST' : 'MEMBER';
+
+        tx.set(msgRef, {
+          roomId,
+          senderUid: uid,
+          senderName,
+          senderRole,
+          text: msgCheck.text,
+          createdAt: FieldValue.serverTimestamp(),
+        });
+
+        return { status: 'OK', messageId: msgRef.id };
+      });
+
+      if (txOutcome.status === 'NOT_FOUND') {
         res.status(404).json({ error: 'ROOM_NOT_FOUND' });
         return;
       }
-      if (roomSnap.data()?.status !== 'ACTIVE') {
+      if (txOutcome.status === 'CLOSED') {
         res.status(410).json({ error: 'ROOM_CLOSED' });
         return;
       }
-      if (!participantSnap.exists) {
+      if (txOutcome.status === 'NOT_MEMBER') {
         res.status(403).json({
           error: 'NOT_ROOM_MEMBER',
           message: 'Mesaj göndermek için odanın aktif üyesi olmalısınız.',
@@ -1233,23 +1597,8 @@ function createWatchPartyHandlers({
         return;
       }
 
-      const participant = participantSnap.data() || {};
-      const senderName = sanitizeDisplayName(participant.displayName, decoded);
-      const senderRole = participant.role === 'HOST' ? 'HOST' : 'MEMBER';
-
-      const msgRef = roomRef.collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_MESSAGES).doc();
-      const serverTimestamp = Date.now();
-      await msgRef.set({
-        roomId,
-        senderUid: uid,
-        senderName,
-        senderRole,
-        text: msgCheck.text,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-
       res.status(200).json({
-        messageId: msgRef.id,
+        messageId: txOutcome.messageId,
         serverTimestamp,
       });
     } catch (err) {
@@ -1296,11 +1645,14 @@ function createWatchPartyFunctions({ admin, db, rtdbUrl = WATCH_PARTY_RTDB_URL }
 module.exports = {
   WATCH_PARTY_RTDB_URL,
   WATCH_PARTY_CONFIG,
+  ALLOWED_ACTIONS,
   generateRoomCode,
   normalizeRoomCode,
   isValidRoomCode,
   isValidSafeId,
   clampPlaybackSpeed,
+  evaluatePremiumEntitlement,
+  pruneSyncEventsMap,
   sanitizeContentPayload,
   sanitizeChatMessage,
   evaluateRateLimitWindow,

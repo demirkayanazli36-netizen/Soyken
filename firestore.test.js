@@ -300,3 +300,39 @@ test('server-only watch_party_room_codes and watch_party_rate_limits collections
   await assertFails(aliceDb.doc('watch_party_rate_limits/join_fail_charlie').delete());
 });
 
+test('closed Watch Party room denies read access to room, participants, and messages even for former members', async () => {
+  await seedWatchPartyRoom('room_closed_1');
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminDb = dbFor(ctx);
+    await adminDb.doc('watch_party_rooms/room_closed_1').update({
+      status: 'CLOSED',
+    });
+  });
+
+  const aliceDb = dbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+  const bobDb = dbFor(
+    testEnv.authenticatedContext('bob', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+  const charlieDb = dbFor(
+    testEnv.authenticatedContext('charlie', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  for (const db of [aliceDb, bobDb, charlieDb]) {
+    await assertFails(db.doc('watch_party_rooms/room_closed_1').get());
+    await assertFails(db.doc('watch_party_rooms/room_closed_1/participants/alice').get());
+    await assertFails(db.collection('watch_party_rooms/room_closed_1/participants').get());
+    await assertFails(db.doc('watch_party_rooms/room_closed_1/messages/msg1').get());
+    await assertFails(db.collection('watch_party_rooms/room_closed_1/messages').get());
+  }
+});
+
+

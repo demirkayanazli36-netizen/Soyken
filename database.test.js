@@ -231,4 +231,78 @@ test('verified member can manage ONLY their own valid presence and connectionSta
       connectionState: 'HACKED',
     }),
   );
+  // Zero/negative timestamps and URL smuggling fields are rejected
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/presence/bob').set({
+      online: true,
+      lastSeenAt: 0,
+      connectionState: 'ONLINE',
+    }),
+  );
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_presence/connectionStatus/bob').set({
+      state: 'ONLINE',
+      updatedAt: now,
+      streamUrl: 'https://secret.example/live.m3u8',
+    }),
+  );
 });
+
+test('closed or removed RTDB Watch Party room denies all reads, meta access, and lingering onDisconnect writes', async () => {
+  await seedRoomRtdb('room_closed_rtdb');
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminRtdb = rtdbFor(ctx);
+    await adminRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/meta').set({
+      status: 'CLOSED',
+      hostId: 'alice',
+    });
+  });
+
+  const aliceRtdb = rtdbFor(
+    testEnv.authenticatedContext('alice', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+  const bobRtdb = rtdbFor(
+    testEnv.authenticatedContext('bob', {
+      firebase: { sign_in_provider: 'google.com' },
+    }),
+  );
+
+  // Closed meta/status blocks reads and writes even while members/alice is still true
+  await assertFails(aliceRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/meta').get());
+  await assertFails(
+    aliceRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/meta/status').set('ACTIVE'),
+  );
+  await assertFails(aliceRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/playbackState').get());
+  await assertFails(bobRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/presence').get());
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/presence/bob').set({
+      online: false,
+      lastSeenAt: Date.now(),
+      connectionState: 'OFFLINE',
+    }),
+  );
+
+  // Completely removed room node also blocks lingering onDisconnect writes (cannot resurrect node)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const adminRtdb = rtdbFor(ctx);
+    await adminRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb').remove();
+  });
+
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/presence/bob').set({
+      online: false,
+      lastSeenAt: Date.now(),
+      connectionState: 'OFFLINE',
+    }),
+  );
+  await assertFails(
+    bobRtdb.ref('watch_party_rtdb/rooms/room_closed_rtdb/connectionStatus/bob').set({
+      state: 'OFFLINE',
+      updatedAt: Date.now(),
+    }),
+  );
+});
+

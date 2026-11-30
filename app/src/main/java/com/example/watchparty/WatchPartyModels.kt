@@ -67,8 +67,7 @@ enum class WatchPartyPlaybackAction(val wireValue: String) {
     PAUSE("PAUSE"),
     SEEK("SEEK"),
     RESUME("RESUME"),
-    CONTENT_CHANGE("CONTENT_CHANGE"),
-    LEAVE_ROOM("LEAVE_ROOM");
+    CONTENT_CHANGE("CONTENT_CHANGE");
 
     companion object {
         fun fromWire(value: String?): WatchPartyPlaybackAction {
@@ -470,6 +469,16 @@ sealed class WatchPartyError(
     data object UnauthorizedHostAction : WatchPartyError(
         code = "FORBIDDEN_HOST_ONLY",
         userMessage = "Oynatma kontrolü yalnızca oda sahibine aittir."
+    )
+
+    data object PremiumRequired : WatchPartyError(
+        code = "PREMIUM_REQUIRED",
+        userMessage = "Birlikte İzle odası oluşturmak ve oynatmayı yönetmek için aktif Soyken Premium aboneliği gereklidir."
+    )
+
+    data object EntitlementCheckFailed : WatchPartyError(
+        code = "ENTITLEMENT_CHECK_FAILED",
+        userMessage = "Abonelik durumunuz şu anda doğrulanamadı. Lütfen birkaç saniye sonra tekrar deneyin."
     )
 
     data object NotRoomMember : WatchPartyError(

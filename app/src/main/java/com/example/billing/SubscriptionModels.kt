@@ -57,6 +57,11 @@ enum class PremiumFeature(
         title = "Sınırsız Yayın Hatırlatıcısı",
         subtitle = "Ücretsiz planda en fazla 2 aktif hatırlatıcı kurulabilir. Premium ile dilediğiniz kadar alarm ekleyin.",
         badge = "ALARM"
+    ),
+    WATCH_PARTY_HOST(
+        title = "Birlikte İzle Oda Kurma & Kontrol",
+        subtitle = "Premium ile özel Birlikte İzle odası kurup oynatmayı yönetin. Arkadaşlarınız davet koduyla ücretsiz katılabilir.",
+        badge = "ODA"
     )
 }
 
@@ -151,6 +156,8 @@ object PremiumGatePolicy {
         if (isPremium) return true
         return height <= 1080
     }
+
+    fun canHostWatchParty(isPremium: Boolean): Boolean = isPremium
 }
 
 enum class OperationType {

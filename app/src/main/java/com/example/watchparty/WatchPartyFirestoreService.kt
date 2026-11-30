@@ -8,11 +8,21 @@ import com.example.billing.handleFirestoreError
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOf
+
+/**
+ * Typed cancellation exception emitted when Firestore security rules revoke read access on a
+ * Watch Party room (e.g., when the host closes the room and `status` transitions to `CLOSED`).
+ */
+class WatchPartyFirestorePermissionRevokedException(
+    val roomId: String,
+    detail: String
+) : Exception("Firestore permission revoked for room=$roomId: $detail")
 
 /**
  * Read-only real-time Firestore observation layer for Watch Party.
@@ -63,6 +73,16 @@ class WatchPartyFirestoreService(context: Context) {
                 .document(roomId)
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
+                        if (error.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                            Log.i(TAG, "Firestore read permission revoked for closed/revoked room=$roomId")
+                            close(
+                                WatchPartyFirestorePermissionRevokedException(
+                                    roomId = roomId,
+                                    detail = error.message.orEmpty()
+                                )
+                            )
+                            return@addSnapshotListener
+                        }
                         handleFirestoreError(error, OperationType.GET, path)
                         close(error)
                         return@addSnapshotListener

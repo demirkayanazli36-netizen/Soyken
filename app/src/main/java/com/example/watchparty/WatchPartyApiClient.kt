@@ -350,10 +350,17 @@ class WatchPartyApiClient(
                 "ROOM_FULL" -> WatchPartyError.RoomFull
                 "ROOM_CLOSED" -> WatchPartyError.RoomClosed
                 "FORBIDDEN_HOST_ONLY" -> WatchPartyError.UnauthorizedHostAction
+                "PREMIUM_REQUIRED" -> WatchPartyError.PremiumRequired
+                "ENTITLEMENT_CHECK_FAILED" -> WatchPartyError.EntitlementCheckFailed
                 "NOT_ROOM_MEMBER" -> WatchPartyError.NotRoomMember
                 "RATE_LIMITED" -> WatchPartyError.RateLimited(retryAfterMs)
                 "TOO_MANY_FAILED_ATTEMPTS" -> WatchPartyError.TooManyFailedAttempts(retryAfterMs)
                 "RTDB_NOT_CONFIGURED" -> WatchPartyError.RealtimeDatabaseNotConfigured
+                "FORBIDDEN_STREAM_URL" -> WatchPartyError.ServerError(
+                    httpCode = httpCode,
+                    serverCode = serverCode,
+                    detail = serverMessage.ifBlank { "Yayın bağlantısı oda verilerine kaydedilemez." }
+                )
                 "INVALID_MESSAGE" -> WatchPartyError.MessageInvalid(
                     serverMessage.ifBlank { "Mesaj formatı geçersiz." }
                 )
