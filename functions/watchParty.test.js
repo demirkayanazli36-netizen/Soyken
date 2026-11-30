@@ -16,6 +16,10 @@ const {
   sanitizeChatMessage,
   evaluateRateLimitWindow,
   computeCleanupBackoffMs,
+  computeEligibleAtMs,
+  buildCloseCleanupTaskId,
+  buildLeaveCleanupTaskId,
+  isValidCleanupTaskPayload,
   createWatchPartyHandlers,
 } = require('./watchParty');
 
@@ -330,13 +334,16 @@ function createMockFirestore() {
     };
   }
 
-  function makeQuery(colPath, filters = [], maxLimit = Infinity) {
+  function makeQuery(colPath, filters = [], maxLimit = Infinity, orderBySpec = null) {
     return {
       where(field, op, value) {
-        return makeQuery(colPath, [...filters, { field, op, value }], maxLimit);
+        return makeQuery(colPath, [...filters, { field, op, value }], maxLimit, orderBySpec);
+      },
+      orderBy(field, direction = 'asc') {
+        return makeQuery(colPath, filters, maxLimit, { field, direction });
       },
       limit(n) {
-        return makeQuery(colPath, filters, n);
+        return makeQuery(colPath, filters, n, orderBySpec);
       },
       async get() {
         queryCount += 1;
@@ -347,15 +354,33 @@ function createMockFirestore() {
           const rel = docPath.slice(prefix.length);
           if (rel.includes('/')) continue; // direct children only
           const ok = filters.every(({ field, op, value }) => {
-            if (op === '==') return rawData?.[field] === value;
+            const actual = rawData?.[field];
+            if (op === '==') return actual === value;
+            // Match Firestore range semantics: absent/null/non-numeric values NEVER match numeric range filters
+            if (typeof actual !== 'number' || !Number.isFinite(actual)) return false;
+            if (op === '<=') return actual <= value;
+            if (op === '<') return actual < value;
+            if (op === '>=') return actual >= value;
+            if (op === '>') return actual > value;
             return false;
           });
           if (ok) {
-            matched.push(makeSnap(docPath));
-            if (matched.length >= maxLimit) break;
+            matched.push({ docPath, rawData });
           }
         }
-        return { docs: matched, empty: matched.length === 0, size: matched.length };
+        if (orderBySpec) {
+          const dir = orderBySpec.direction === 'desc' ? -1 : 1;
+          matched.sort((a, b) => {
+            const av = a.rawData?.[orderBySpec.field];
+            const bv = b.rawData?.[orderBySpec.field];
+            if (av === bv) return a.docPath.localeCompare(b.docPath);
+            if (av === undefined || av === null) return 1;
+            if (bv === undefined || bv === null) return -1;
+            return av < bv ? -dir : dir;
+          });
+        }
+        const sliced = matched.slice(0, maxLimit).map((m) => makeSnap(m.docPath));
+        return { docs: sliced, empty: sliced.length === 0, size: sliced.length };
       },
     };
   }
@@ -1510,10 +1535,8 @@ test('leaveWatchPartyRoom supports retry after transient RTDB cleanup failure wi
   assert.equal(first.res.statusCode, 500);
   assert.equal(first.res.payload.cleanupPending, true);
   assert.equal(fsMock.docs.get('watch_party_rooms/room_retry').participantCount, 1);
-  assert.equal(
-    fsMock.docs.get('watch_party_cleanup_tasks/leave_room_retry_member_uid').status,
-    'PENDING',
-  );
+  const retryTaskPath = `watch_party_cleanup_tasks/${buildLeaveCleanupTaskId('room_retry', 'member_uid')}`;
+  assert.equal(fsMock.docs.get(retryTaskPath).status, 'PENDING');
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_retry/members/member_uid'), true);
 
   // Retry after RTDB recovers: revokes RTDB cleanly WITHOUT double-decrementing participantCount!
@@ -1523,7 +1546,7 @@ test('leaveWatchPartyRoom supports retry after transient RTDB cleanup failure wi
   assert.equal(retry.res.statusCode, 200);
   assert.equal(fsMock.docs.get('watch_party_rooms/room_retry').participantCount, 1);
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_retry/members/member_uid'), undefined);
-  assert.equal(fsMock.docs.has('watch_party_cleanup_tasks/leave_room_retry_member_uid'), false);
+  assert.equal(fsMock.docs.has(retryTaskPath), false);
 });
 
 test('sendPlaybackCommand concurrent with room close aborts RTDB tx (410 ROOM_CLOSED) and never resurrects RTDB room', async () => {
@@ -1866,7 +1889,8 @@ test('closeWatchPartyRoom NEVER reports 200 on RTDB failure; stays CLOSING with 
   assert.equal(first.res.payload.cleanupPending, true);
   assert.equal(fsMock.docs.get('watch_party_rooms/room_close_fail').status, 'CLOSING');
   assert.equal(fsMock.docs.has('watch_party_room_codes/CLF234'), false);
-  const taskDoc = fsMock.docs.get('watch_party_cleanup_tasks/close_room_close_fail');
+  const closeFailTaskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_close_fail')}`;
+  const taskDoc = fsMock.docs.get(closeFailTaskPath);
   assert.equal(taskDoc.status, 'PENDING');
   assert.equal(taskDoc.taskType, 'CLOSE_ROOM');
   assert.match(taskDoc.lastError, /SIMULATED_RTDB_REMOVE_FAILURE/);
@@ -1883,7 +1907,7 @@ test('closeWatchPartyRoom NEVER reports 200 on RTDB failure; stays CLOSING with 
   assert.equal(second.res.payload.alreadyClosed, false);
   assert.equal(fsMock.docs.get('watch_party_rooms/room_close_fail').status, 'CLOSED');
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_close_fail'), undefined);
-  assert.equal(fsMock.docs.has('watch_party_cleanup_tasks/close_room_close_fail'), false);
+  assert.equal(fsMock.docs.has(closeFailTaskPath), false);
 
   // Attempt 3: idempotent retry returns alreadyClosed: true
   const third = createMockReqRes({ token: 'host-token', body: { roomId: 'room_close_fail' } });
@@ -2055,9 +2079,8 @@ test('stale leave cleanup NEVER deletes a newer rejoin, and delayed old join NEV
   const leave1 = createMockReqRes({ token: 'member-token', body: { roomId } });
   await handlers.leaveWatchPartyRoom(leave1.req, leave1.res);
   assert.equal(leave1.res.statusCode, 500);
-  const staleTaskSnapshot = structuredClone(
-    fsMock.docs.get(`watch_party_cleanup_tasks/leave_${roomId}_member_uid`),
-  );
+  const staleLeaveTaskPath = `watch_party_cleanup_tasks/${buildLeaveCleanupTaskId(roomId, 'member_uid')}`;
+  const staleTaskSnapshot = structuredClone(fsMock.docs.get(staleLeaveTaskPath));
   assert.equal(staleTaskSnapshot.targetVersion, 2);
 
   // 3. RTDB recovers and member REJOINS -> gets newer membershipVersion=3
@@ -2072,10 +2095,11 @@ test('stale leave cleanup NEVER deletes a newer rejoin, and delayed old join NEV
   assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${roomId}/members/member_uid`), true);
 
   // 4. Simulate an in-flight stale cleanup task (targetVersion=2) running AFTER rejoin (v=3) and backoff window
-  fsMock.seed(`watch_party_cleanup_tasks/leave_${roomId}_member_uid`, {
+  fsMock.seed(staleLeaveTaskPath, {
     ...staleTaskSnapshot,
     nextAttemptAtMs: 0,
     leaseExpiresAtMs: 0,
+    eligibleAtMs: 0,
   });
   const reconcileSummary = await handlers.processPendingCleanupTasks();
   assert.equal(reconcileSummary.skippedStale, 1);
@@ -2201,7 +2225,10 @@ test('concurrent close, join, and playback commands never reactivate or resurrec
   assert.equal(fsMock.docs.get('watch_party_rooms/room_concur').status, 'CLOSED');
   assert.equal(fsMock.docs.has('watch_party_room_codes/CNC234'), false);
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_concur'), undefined);
-  assert.equal(fsMock.docs.has('watch_party_cleanup_tasks/close_room_concur'), false);
+  assert.equal(
+    fsMock.docs.has(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_concur')}`),
+    false,
+  );
 });
 
 test('simulated mid-execution crash between Firestore and RTDB is safely reconciled by processPendingCleanupTasks', async () => {
@@ -2209,7 +2236,10 @@ test('simulated mid-execution crash between Firestore and RTDB is safely reconci
   const rtdbMock = createMockRtdb();
   const { logger } = createMockLogger();
 
-  // Scenario 1: Function crashed right after closeWatchPartyRoom Phase 1 (Firestore CLOSING + PENDING task, RTDB still ACTIVE)
+  const closeCrashTaskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_crash_close')}`;
+  const leaveCrashTaskPath = `watch_party_cleanup_tasks/${buildLeaveCleanupTaskId('room_crash_leave', 'member_uid')}`;
+
+  // Scenario 1: Function crashed right after closeWatchPartyRoom Phase 1 (inline lease expired)
   fsMock.seed('watch_party_rooms/room_crash_close', {
     roomCode: 'CRS234',
     hostId: 'host_uid',
@@ -2217,12 +2247,17 @@ test('simulated mid-execution crash between Firestore and RTDB is safely reconci
     participantCount: 2,
     rtdbCleanupState: 'PENDING',
   });
-  fsMock.seed('watch_party_cleanup_tasks/close_room_crash_close', {
+  fsMock.seed(closeCrashTaskPath, {
     taskType: 'CLOSE_ROOM',
     roomId: 'room_crash_close',
     requestedBy: 'host_uid',
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 1,
+    leaseOwner: 'crashed_inline_close',
+    leaseExpiresAtMs: NOW_MS - 1000,
+    nextAttemptAtMs: 0,
+    eligibleAtMs: NOW_MS - 1000,
   });
   rtdbMock.setAt('watch_party_rtdb/rooms/room_crash_close', {
     meta: { status: 'ACTIVE', hostId: 'host_uid' },
@@ -2230,7 +2265,7 @@ test('simulated mid-execution crash between Firestore and RTDB is safely reconci
     playbackState: { commandSequence: 3 },
   });
 
-  // Scenario 2: Function crashed right after leaveWatchPartyRoom Phase 1 (Firestore member removed + PENDING task, RTDB still has member)
+  // Scenario 2: Function crashed right after leaveWatchPartyRoom Phase 1 (inline lease expired)
   fsMock.seed('watch_party_rooms/room_crash_leave', {
     roomCode: 'CRL234',
     hostId: 'host_uid',
@@ -2243,13 +2278,18 @@ test('simulated mid-execution crash between Firestore and RTDB is safely reconci
     role: 'HOST',
     membershipVersion: 1,
   });
-  fsMock.seed('watch_party_cleanup_tasks/leave_room_crash_leave_member_uid', {
+  fsMock.seed(leaveCrashTaskPath, {
     taskType: 'REVOKE_MEMBER',
     roomId: 'room_crash_leave',
     uid: 'member_uid',
     targetVersion: 2,
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 1,
+    leaseOwner: 'crashed_inline_leave',
+    leaseExpiresAtMs: NOW_MS - 1000,
+    nextAttemptAtMs: 0,
+    eligibleAtMs: NOW_MS - 1000,
   });
   rtdbMock.setAt('watch_party_rtdb/rooms/room_crash_leave', {
     meta: { status: 'ACTIVE', hostId: 'host_uid', memberVersions: { host_uid: 1, member_uid: 2 } },
@@ -2276,7 +2316,7 @@ test('simulated mid-execution crash between Firestore and RTDB is safely reconci
   // Crash-close reconciled cleanly
   assert.equal(fsMock.docs.get('watch_party_rooms/room_crash_close').status, 'CLOSED');
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_crash_close'), undefined);
-  assert.equal(fsMock.docs.has('watch_party_cleanup_tasks/close_room_crash_close'), false);
+  assert.equal(fsMock.docs.has(closeCrashTaskPath), false);
 
   // Crash-leave reconciled cleanly without double-decrementing participantCount
   assert.equal(fsMock.docs.get('watch_party_rooms/room_crash_leave').participantCount, 1);
@@ -2293,10 +2333,7 @@ test('simulated mid-execution crash between Firestore and RTDB is safely reconci
     undefined,
   );
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_crash_leave/members/host_uid'), true);
-  assert.equal(
-    fsMock.docs.has('watch_party_cleanup_tasks/leave_room_crash_leave_member_uid'),
-    false,
-  );
+  assert.equal(fsMock.docs.has(leaveCrashTaskPath), false);
 });
 
 test('computeCleanupBackoffMs enforces capped exponential backoff curve', () => {
@@ -2337,11 +2374,13 @@ test('processPendingCleanupTasks does strictly 1 Firestore query, 0 writes, and 
     status: 'ACTIVE',
     participantCount: 3,
   });
-  fsMock.seed('watch_party_cleanup_tasks/close_old_dead', {
+  fsMock.seed(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId('old_dead_room')}`, {
     taskType: 'CLOSE_ROOM',
     roomId: 'old_dead_room',
     status: 'DEAD_LETTER',
+    taskGeneration: 1,
     attempts: 12,
+    eligibleAtMs: null,
   });
   fsMock.resetWriteCount();
   rtdbMock.resetMutationCount();
@@ -2375,6 +2414,7 @@ test('concurrent processPendingCleanupTasks executions claim each task exclusive
     },
   });
   const { logger } = createMockLogger();
+  const taskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_concurrent_cleanup')}`;
 
   fsMock.seed('watch_party_rooms/room_concurrent_cleanup', {
     roomCode: 'CNC234',
@@ -2382,13 +2422,15 @@ test('concurrent processPendingCleanupTasks executions claim each task exclusive
     status: 'CLOSING',
     participantCount: 1,
   });
-  fsMock.seed('watch_party_cleanup_tasks/close_room_concurrent_cleanup', {
+  fsMock.seed(taskPath, {
     taskType: 'CLOSE_ROOM',
     roomId: 'room_concurrent_cleanup',
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 1,
     leaseExpiresAtMs: 0,
     nextAttemptAtMs: 0,
+    eligibleAtMs: 0,
   });
   rtdbMock.setAt('watch_party_rtdb/rooms/room_concurrent_cleanup', {
     meta: { status: 'ACTIVE', hostId: 'host_uid' },
@@ -2416,17 +2458,15 @@ test('concurrent processPendingCleanupTasks executions claim each task exclusive
   assert.equal(rtdbRevokeCalls, 1);
   assert.equal(fsMock.docs.get('watch_party_rooms/room_concurrent_cleanup').status, 'CLOSED');
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_concurrent_cleanup'), undefined);
-  assert.equal(
-    fsMock.docs.has('watch_party_cleanup_tasks/close_room_concurrent_cleanup'),
-    false,
-  );
+  assert.equal(fsMock.docs.has(taskPath), false);
 });
 
 test('processPendingCleanupTasks enforces exponential backoff, lease expiry recovery, and terminal DEAD_LETTER cap (no infinite retries)', async () => {
   const fsMock = createMockFirestore();
   const rtdbMock = createMockRtdb({ failOnTransaction: true });
-  const { logger } = createMockLogger();
+  const { logger, logs } = createMockLogger();
   let currentNowMs = NOW_MS;
+  const taskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_dead_letter')}`;
 
   fsMock.seed('watch_party_rooms/room_dead_letter', {
     roomCode: 'DLT234',
@@ -2435,14 +2475,16 @@ test('processPendingCleanupTasks enforces exponential backoff, lease expiry reco
     participantCount: 1,
   });
   // Seed at attempt 10 with an active lease from a crashed worker that expires at NOW_MS + 90s
-  fsMock.seed('watch_party_cleanup_tasks/close_room_dead_letter', {
+  fsMock.seed(taskPath, {
     taskType: 'CLOSE_ROOM',
     roomId: 'room_dead_letter',
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 10,
     leaseOwner: 'crashed_worker',
     leaseExpiresAtMs: NOW_MS + 90_000,
     nextAttemptAtMs: 0,
+    eligibleAtMs: NOW_MS + 90_000,
   });
   rtdbMock.setAt('watch_party_rtdb/rooms/room_dead_letter', {
     meta: { status: 'ACTIVE', hostId: 'host_uid' },
@@ -2459,39 +2501,49 @@ test('processPendingCleanupTasks enforces exponential backoff, lease expiry reco
     clockMs: () => currentNowMs,
   });
 
-  // 1) Before crashed worker lease expires -> skippedLocked with zero RTDB work
+  // 1) Before crashed worker lease expires -> excluded by eligibleAtMs index query (0 wasted work!)
   const lockedRun = await handlers.processPendingCleanupTasks();
-  assert.equal(lockedRun.skippedLocked, 1);
+  assert.equal(lockedRun.processed, 0);
   assert.equal(lockedRun.claimed, 0);
 
-  // 2) After lease expires -> attempt 11 fails, sets exponential backoff (60 min cap), stays PENDING
+  // 2) After lease expires -> attempt 11 fails, sets exponential backoff (60 min cap) + eligibleAtMs
   currentNowMs += 95_000;
   const attempt11 = await handlers.processPendingCleanupTasks();
   assert.equal(attempt11.claimed, 1);
   assert.equal(attempt11.failed, 1);
   assert.equal(attempt11.deadLettered, 0);
-  const taskAfter11 = fsMock.docs.get('watch_party_cleanup_tasks/close_room_dead_letter');
+  const taskAfter11 = fsMock.docs.get(taskPath);
   assert.equal(taskAfter11.status, 'PENDING');
   assert.equal(taskAfter11.attempts, 11);
   assert.equal(taskAfter11.leaseOwner, null);
   assert.equal(taskAfter11.nextAttemptAtMs, currentNowMs + 3_600_000);
+  assert.equal(taskAfter11.eligibleAtMs, currentNowMs + 3_600_000);
 
-  // 3) Run 10 minutes later (still in backoff) -> skippedBackoff, zero transactions/RTDB calls
+  // 3) Run 10 minutes later (still in backoff) -> excluded by eligibleAtMs index query (0 writes!)
   currentNowMs += 10 * 60_000;
+  fsMock.resetWriteCount();
   const backoffRun = await handlers.processPendingCleanupTasks();
-  assert.equal(backoffRun.skippedBackoff, 1);
+  assert.equal(backoffRun.processed, 0);
   assert.equal(backoffRun.claimed, 0);
+  assert.equal(fsMock.getQueryCount(), 1);
+  assert.equal(fsMock.getWriteCount(), 0);
 
-  // 4) Run after backoff expires -> attempt 12 (CLEANUP_MAX_ATTEMPTS) fails and moves to DEAD_LETTER
+  // 4) Run after backoff expires -> attempt 12 (CLEANUP_MAX_ATTEMPTS) fails, moves to DEAD_LETTER, emits structured ERROR log
   currentNowMs += 55 * 60_000;
   const attempt12 = await handlers.processPendingCleanupTasks();
   assert.equal(attempt12.claimed, 1);
   assert.equal(attempt12.failed, 1);
   assert.equal(attempt12.deadLettered, 1);
-  const taskAfter12 = fsMock.docs.get('watch_party_cleanup_tasks/close_room_dead_letter');
+  const taskAfter12 = fsMock.docs.get(taskPath);
   assert.equal(taskAfter12.status, 'DEAD_LETTER');
   assert.equal(taskAfter12.attempts, WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS);
   assert.equal(taskAfter12.nextAttemptAtMs, null);
+  assert.equal(taskAfter12.eligibleAtMs, null);
+  const deadLetterLog = logs.error.find((e) => e.msg === 'WATCH_PARTY_CLEANUP_DEAD_LETTER');
+  assert.ok(deadLetterLog, 'Expected structured WATCH_PARTY_CLEANUP_DEAD_LETTER ERROR log');
+  assert.equal(deadLetterLog.meta.alertType, 'WATCH_PARTY_CLEANUP_DEAD_LETTER');
+  assert.equal(deadLetterLog.meta.reason, 'MAX_ATTEMPTS_EXCEEDED');
+  assert.equal(deadLetterLog.meta.roomId, 'room_dead_letter');
 
   // 5) Subsequent scheduled run finds 0 PENDING tasks (zero infinite retries / zero extra cost)
   fsMock.resetWriteCount();
@@ -2504,7 +2556,10 @@ test('processPendingCleanupTasks enforces exponential backoff, lease expiry reco
 test('processPendingCleanupTasks moves malformed/unknown tasks to DEAD_LETTER immediately and NEVER deletes ACTIVE rooms or newer rejoined memberships', async () => {
   const fsMock = createMockFirestore();
   const rtdbMock = createMockRtdb();
-  const { logger } = createMockLogger();
+  const { logger, logs } = createMockLogger();
+
+  const activeCloseTaskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_active_guard')}`;
+  const rejoinLeaveTaskPath = `watch_party_cleanup_tasks/${buildLeaveCleanupTaskId('room_rejoin_guard', 'member_uid')}`;
 
   // Case A: Stale CLOSE_ROOM pointing at an ACTIVE room -> MUST NOT touch room or RTDB
   fsMock.seed('watch_party_rooms/room_active_guard', {
@@ -2518,11 +2573,13 @@ test('processPendingCleanupTasks moves malformed/unknown tasks to DEAD_LETTER im
     hostId: 'host_uid',
     active: true,
   });
-  fsMock.seed('watch_party_cleanup_tasks/close_room_active_guard', {
+  fsMock.seed(activeCloseTaskPath, {
     taskType: 'CLOSE_ROOM',
     roomId: 'room_active_guard',
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 0,
+    eligibleAtMs: 0,
   });
   rtdbMock.setAt('watch_party_rtdb/rooms/room_active_guard', {
     meta: { status: 'ACTIVE', hostId: 'host_uid' },
@@ -2543,13 +2600,15 @@ test('processPendingCleanupTasks moves malformed/unknown tasks to DEAD_LETTER im
     role: 'MEMBER',
     membershipVersion: 5,
   });
-  fsMock.seed('watch_party_cleanup_tasks/leave_room_rejoin_guard_member_uid', {
+  fsMock.seed(rejoinLeaveTaskPath, {
     taskType: 'REVOKE_MEMBER',
     roomId: 'room_rejoin_guard',
     uid: 'member_uid',
     targetVersion: 2,
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 0,
+    eligibleAtMs: 0,
   });
   rtdbMock.setAt('watch_party_rtdb/rooms/room_rejoin_guard', {
     meta: { status: 'ACTIVE', hostId: 'host_uid', memberVersions: { host_uid: 1, member_uid: 5 } },
@@ -2558,12 +2617,14 @@ test('processPendingCleanupTasks moves malformed/unknown tasks to DEAD_LETTER im
     playbackState: { commandSequence: 2 },
   });
 
-  // Case C: Corrupted/unknown task payload -> moved immediately to DEAD_LETTER
+  // Case C: Corrupted/unknown task payload -> moved immediately to DEAD_LETTER with ERROR log
   fsMock.seed('watch_party_cleanup_tasks/bad_task_1', {
     taskType: 'UNKNOWN_OP',
     roomId: 'invalid/path',
     status: 'PENDING',
+    taskGeneration: 1,
     attempts: 0,
+    eligibleAtMs: 0,
   });
 
   const handlers = createWatchPartyHandlers({
@@ -2586,7 +2647,7 @@ test('processPendingCleanupTasks moves malformed/unknown tasks to DEAD_LETTER im
   assert.equal(fsMock.docs.has('watch_party_room_codes/ACT234'), true);
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_active_guard/meta/status'), 'ACTIVE');
   assert.equal(rtdbMock.getAt('watch_party_rtdb/rooms/room_active_guard/members/host_uid'), true);
-  assert.equal(fsMock.docs.has('watch_party_cleanup_tasks/close_room_active_guard'), false);
+  assert.equal(fsMock.docs.has(activeCloseTaskPath), false);
 
   // Rejoined member (version 5) remains 100% intact in Firestore & RTDB
   assert.equal(
@@ -2598,13 +2659,19 @@ test('processPendingCleanupTasks moves malformed/unknown tasks to DEAD_LETTER im
     rtdbMock.getAt('watch_party_rtdb/rooms/room_rejoin_guard/presence/member_uid/online'),
     true,
   );
-  assert.equal(
-    fsMock.docs.has('watch_party_cleanup_tasks/leave_room_rejoin_guard_member_uid'),
-    false,
-  );
+  assert.equal(fsMock.docs.has(rejoinLeaveTaskPath), false);
 
-  // Corrupted task moved to DEAD_LETTER so it never retries again
+  // Corrupted task moved to DEAD_LETTER with structured ERROR log
   assert.equal(fsMock.docs.get('watch_party_cleanup_tasks/bad_task_1').status, 'DEAD_LETTER');
+  assert.equal(
+    logs.error.some(
+      (e) =>
+        e.msg === 'WATCH_PARTY_CLEANUP_DEAD_LETTER' &&
+        e.meta.taskId === 'bad_task_1' &&
+        e.meta.reason === 'INVALID_TASK_PAYLOAD',
+    ),
+    true,
+  );
 });
 
 test('processPendingCleanupTasks clamps excessive batch limit to CLEANUP_MAX_BATCH_LIMIT (25)', async () => {
@@ -2620,11 +2687,13 @@ test('processPendingCleanupTasks clamps excessive batch limit to CLEANUP_MAX_BAT
       status: 'CLOSING',
       participantCount: 1,
     });
-    fsMock.seed(`watch_party_cleanup_tasks/close_${roomId}`, {
+    fsMock.seed(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`, {
       taskType: 'CLOSE_ROOM',
       roomId,
       status: 'PENDING',
+      taskGeneration: 1,
       attempts: 0,
+      eligibleAtMs: i,
     });
     rtdbMock.setAt(`watch_party_rtdb/rooms/${roomId}`, {
       meta: { status: 'CLOSING', hostId: 'host_uid' },
@@ -2651,5 +2720,650 @@ test('processPendingCleanupTasks clamps excessive batch limit to CLEANUP_MAX_BAT
   assert.equal(run2.processed, 5);
   assert.equal(run2.succeeded, 5);
 });
+
+// ---------------------------------------------------------------------------
+// Queue Starvation, Collision-Free Task IDs, Lease/Generation Fencing & DEAD_LETTER Reprocess Tests
+// ---------------------------------------------------------------------------
+
+test('cleanup task ID builders eliminate underscore delimiter collisions and enforce fixed safe length', () => {
+  const id1 = buildLeaveCleanupTaskId('a_b', 'c');
+  const id2 = buildLeaveCleanupTaskId('a', 'b_c');
+  assert.notEqual(id1, id2);
+  assert.match(id1, /^leave_[0-9a-f]{40}$/);
+  assert.match(id2, /^leave_[0-9a-f]{40}$/);
+
+  const longRoom = 'r'.repeat(128);
+  const longUid = 'u'.repeat(128);
+  const longLeaveId = buildLeaveCleanupTaskId(longRoom, longUid);
+  const longCloseId = buildCloseCleanupTaskId(longRoom);
+  assert.equal(longLeaveId.length, 46);
+  assert.equal(longCloseId.length, 46);
+  assert.notEqual(longLeaveId, longCloseId);
+  assert.equal(computeEligibleAtMs(100, 250), 250);
+  assert.equal(computeEligibleAtMs(500, 250), 500);
+  assert.equal(computeEligibleAtMs(null, undefined), 0);
+});
+
+test('first 20 tasks in backoff NEVER starve ready tasks #21-#23 (single bounded query)', async () => {
+  const fsMock = createMockFirestore();
+  const rtdbMock = createMockRtdb();
+  const { logger } = createMockLogger();
+
+  // Seed 20 tasks in backoff (eligibleAtMs in future)
+  for (let i = 1; i <= 20; i += 1) {
+    const roomId = `room_backoff_${i}`;
+    fsMock.seed(`watch_party_rooms/${roomId}`, {
+      roomCode: `BF${String(i).padStart(4, '0')}`,
+      hostId: 'host_uid',
+      status: 'CLOSING',
+      participantCount: 1,
+    });
+    fsMock.seed(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`, {
+      taskType: 'CLOSE_ROOM',
+      roomId,
+      status: 'PENDING',
+      taskGeneration: 1,
+      attempts: 3,
+      leaseOwner: null,
+      leaseExpiresAtMs: 0,
+      nextAttemptAtMs: NOW_MS + 120_000 + i * 1000,
+      eligibleAtMs: NOW_MS + 120_000 + i * 1000,
+    });
+  }
+
+  // Seed 3 ready tasks AFTER the 20 backoff tasks
+  for (let j = 21; j <= 23; j += 1) {
+    const roomId = `room_ready_${j}`;
+    fsMock.seed(`watch_party_rooms/${roomId}`, {
+      roomCode: `RD${String(j).padStart(4, '0')}`,
+      hostId: 'host_uid',
+      status: 'CLOSING',
+      participantCount: 1,
+    });
+    fsMock.seed(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`, {
+      taskType: 'CLOSE_ROOM',
+      roomId,
+      status: 'PENDING',
+      taskGeneration: 1,
+      attempts: 0,
+      leaseOwner: null,
+      leaseExpiresAtMs: 0,
+      nextAttemptAtMs: 0,
+      eligibleAtMs: NOW_MS - (30 - j) * 1000,
+    });
+    rtdbMock.setAt(`watch_party_rtdb/rooms/${roomId}`, {
+      meta: { status: 'CLOSING', hostId: 'host_uid' },
+      playbackState: { commandSequence: 1 },
+    });
+  }
+
+  fsMock.resetWriteCount();
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  const summary = await handlers.processPendingCleanupTasks({ limit: 20 });
+  assert.equal(summary.processed, 3);
+  assert.equal(summary.succeeded, 3);
+  assert.equal(summary.failed, 0);
+  assert.equal(fsMock.getQueryCount(), 1);
+
+  for (let j = 21; j <= 23; j += 1) {
+    const roomId = `room_ready_${j}`;
+    assert.equal(fsMock.docs.get(`watch_party_rooms/${roomId}`).status, 'CLOSED');
+    assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${roomId}`), undefined);
+  }
+  // Backoff tasks remain untouched & waiting
+  assert.equal(
+    fsMock.docs.get(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId('room_backoff_1')}`).status,
+    'PENDING',
+  );
+});
+
+test('first 20 tasks with active leases NEVER block ready task #21', async () => {
+  const fsMock = createMockFirestore();
+  const rtdbMock = createMockRtdb();
+  const { logger } = createMockLogger();
+
+  for (let i = 1; i <= 20; i += 1) {
+    const roomId = `room_leased_${i}`;
+    fsMock.seed(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`, {
+      taskType: 'CLOSE_ROOM',
+      roomId,
+      status: 'PENDING',
+      taskGeneration: 1,
+      attempts: 1,
+      leaseOwner: `other_worker_${i}`,
+      leaseExpiresAtMs: NOW_MS + 60_000,
+      nextAttemptAtMs: 0,
+      eligibleAtMs: NOW_MS + 60_000,
+    });
+  }
+
+  const readyRoomId = 'room_ready_past_leases';
+  const readyTaskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId(readyRoomId)}`;
+  fsMock.seed(`watch_party_rooms/${readyRoomId}`, {
+    roomCode: 'RLS234',
+    hostId: 'host_uid',
+    status: 'CLOSING',
+    participantCount: 1,
+  });
+  fsMock.seed(readyTaskPath, {
+    taskType: 'CLOSE_ROOM',
+    roomId: readyRoomId,
+    status: 'PENDING',
+    taskGeneration: 1,
+    attempts: 0,
+    leaseOwner: null,
+    leaseExpiresAtMs: 0,
+    nextAttemptAtMs: 0,
+    eligibleAtMs: NOW_MS - 5000,
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${readyRoomId}`, {
+    meta: { status: 'CLOSING', hostId: 'host_uid' },
+    playbackState: { commandSequence: 1 },
+  });
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  const summary = await handlers.processPendingCleanupTasks({ limit: 20 });
+  assert.equal(summary.processed, 1);
+  assert.equal(summary.succeeded, 1);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${readyRoomId}`).status, 'CLOSED');
+  assert.equal(fsMock.docs.has(readyTaskPath), false);
+});
+
+test('deleted/completed task can NEVER be resurrected by an older failing worker', async () => {
+  const fsMock = createMockFirestore();
+  const { logger } = createMockLogger();
+  const roomId = 'room_no_resurrect';
+  const taskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`;
+
+  fsMock.seed(`watch_party_rooms/${roomId}`, {
+    roomCode: 'NRS234',
+    hostId: 'host_uid',
+    status: 'CLOSING',
+    participantCount: 1,
+  });
+  fsMock.seed(taskPath, {
+    taskType: 'CLOSE_ROOM',
+    roomId,
+    status: 'PENDING',
+    taskGeneration: 1,
+    attempts: 0,
+    leaseOwner: null,
+    leaseExpiresAtMs: 0,
+    nextAttemptAtMs: 0,
+    eligibleAtMs: 0,
+  });
+
+  // While Worker A is talking to RTDB, another worker completes & deletes the task; then Worker A's RTDB call fails!
+  const rtdbMock = createMockRtdb({
+    failOnTransaction: true,
+    onBeforeTransaction: async () => {
+      fsMock.docs.delete(taskPath);
+      fsMock.seed(`watch_party_rooms/${roomId}`, {
+        roomCode: 'NRS234',
+        hostId: 'host_uid',
+        status: 'CLOSED',
+        participantCount: 0,
+      });
+    },
+  });
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  const summary = await handlers.processPendingCleanupTasks({ workerId: 'stale_worker_A' });
+  assert.equal(summary.failed, 1);
+  assert.equal(summary.skippedLeaseLost, 1);
+  // CRITICAL: Deleted task MUST stay deleted (NEVER recreated via set!)
+  assert.equal(fsMock.docs.has(taskPath), false);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${roomId}`).status, 'CLOSED');
+});
+
+test('older worker with stale taskGeneration CANNOT delete or overwrite a newer generation leave task or newer membership', async () => {
+  const fsMock = createMockFirestore();
+  const { logger } = createMockLogger();
+  const roomId = 'room_gen_fence';
+  const uid = 'member_uid';
+  const taskPath = `watch_party_cleanup_tasks/${buildLeaveCleanupTaskId(roomId, uid)}`;
+
+  fsMock.seed(`watch_party_rooms/${roomId}`, {
+    roomCode: 'GNF234',
+    hostId: 'host_uid',
+    status: 'ACTIVE',
+    participantCount: 1,
+    membershipSeq: 2,
+    cleanupGenerationSeq: 1,
+    rtdbCleanupPending: { [uid]: 2 },
+  });
+  fsMock.seed(taskPath, {
+    taskType: 'REVOKE_MEMBER',
+    roomId,
+    uid,
+    targetVersion: 2,
+    status: 'PENDING',
+    taskGeneration: 1,
+    attempts: 0,
+    leaseOwner: null,
+    leaseExpiresAtMs: 0,
+    nextAttemptAtMs: 0,
+    eligibleAtMs: 0,
+  });
+
+  // Mid-flight during Worker A (gen=1, targetVersion=2), user rejoins (v=3) and leaves again (v=3, gen=2)!
+  const rtdbMock = createMockRtdb({
+    onBeforeTransaction: async () => {
+      // Newer rejoin (v=3) already wrote memberVersions[uid]=3 in RTDB, and a newer leave (gen=2) replaced the task!
+      rtdbMock.setAt(`watch_party_rtdb/rooms/${roomId}/meta/memberVersions/${uid}`, 3);
+      rtdbMock.setAt(`watch_party_rtdb/rooms/${roomId}/members/${uid}`, true);
+      fsMock.seed(`watch_party_rooms/${roomId}`, {
+        roomCode: 'GNF234',
+        hostId: 'host_uid',
+        status: 'ACTIVE',
+        participantCount: 1,
+        membershipSeq: 3,
+        cleanupGenerationSeq: 2,
+        rtdbCleanupPending: { [uid]: 3 },
+      });
+      fsMock.seed(taskPath, {
+        taskType: 'REVOKE_MEMBER',
+        roomId,
+        uid,
+        targetVersion: 3,
+        status: 'PENDING',
+        taskGeneration: 2,
+        attempts: 1,
+        leaseOwner: 'newer_inline_worker',
+        leaseExpiresAtMs: NOW_MS + 30_000,
+        nextAttemptAtMs: 0,
+        eligibleAtMs: NOW_MS + 30_000,
+      });
+    },
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${roomId}`, {
+    meta: { status: 'ACTIVE', hostId: 'host_uid', memberVersions: { host_uid: 1, [uid]: 2 } },
+    members: { host_uid: true, [uid]: true },
+    playbackState: { commandSequence: 1 },
+  });
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  const summary = await handlers.processPendingCleanupTasks({ workerId: 'old_worker_gen1' });
+  assert.equal(summary.skippedLeaseLost, 1);
+  assert.equal(summary.succeeded, 0);
+
+  // Newer generation task (gen=2, targetVersion=3) MUST remain intact!
+  const preservedTask = fsMock.docs.get(taskPath);
+  assert.ok(preservedTask, 'Newer generation task must NOT be deleted by old worker');
+  assert.equal(preservedTask.taskGeneration, 2);
+  assert.equal(preservedTask.targetVersion, 3);
+  assert.equal(preservedTask.leaseOwner, 'newer_inline_worker');
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${roomId}`).rtdbCleanupPending[uid], 3);
+  // Newer RTDB membership (v=3) was NOT revoked by old gen=1 worker
+  assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${roomId}/members/${uid}`), true);
+});
+
+test('worker whose lease expired mid-execution CANNOT finalize or delete the task', async () => {
+  const fsMock = createMockFirestore();
+  const { logger } = createMockLogger();
+  let currentNowMs = NOW_MS;
+  const roomId = 'room_expired_lease';
+  const taskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`;
+
+  fsMock.seed(`watch_party_rooms/${roomId}`, {
+    roomCode: 'EXP234',
+    hostId: 'host_uid',
+    status: 'CLOSING',
+    participantCount: 1,
+  });
+  fsMock.seed(taskPath, {
+    taskType: 'CLOSE_ROOM',
+    roomId,
+    status: 'PENDING',
+    taskGeneration: 1,
+    attempts: 0,
+    leaseOwner: null,
+    leaseExpiresAtMs: 0,
+    nextAttemptAtMs: 0,
+    eligibleAtMs: 0,
+  });
+
+  // Simulate Worker A stalling for 120s (> 90s lease TTL) before reaching finalize!
+  let stalledOnce = false;
+  const rtdbMock = createMockRtdb({
+    onBeforeTransaction: async () => {
+      if (!stalledOnce) {
+        stalledOnce = true;
+        currentNowMs += 120_000;
+      }
+    },
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${roomId}`, {
+    meta: { status: 'CLOSING', hostId: 'host_uid' },
+    playbackState: { commandSequence: 1 },
+  });
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => currentNowMs,
+  });
+
+  const summary = await handlers.processPendingCleanupTasks({ workerId: 'slow_worker_A' });
+  assert.equal(summary.claimed, 1);
+  assert.equal(summary.succeeded, 0);
+  assert.equal(summary.skippedLeaseLost, 1);
+  // Expired worker MUST NOT have finalized Firestore or deleted the task!
+  assert.equal(fsMock.docs.has(taskPath), true);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${roomId}`).status, 'CLOSING');
+
+  // Fresh Worker B runs after lease expiry, reclaims cleanly, and finishes idempotently
+  const recovery = await handlers.processPendingCleanupTasks({ workerId: 'fresh_worker_B' });
+  assert.equal(recovery.claimed, 1);
+  assert.equal(recovery.succeeded, 1);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${roomId}`).status, 'CLOSED');
+  assert.equal(fsMock.docs.has(taskPath), false);
+});
+
+test('admin-only reprocessDeadLetterCleanupTask safely reprocesses valid CLOSING task and refuses ACTIVE rooms or newer memberships', async () => {
+  const fsMock = createMockFirestore();
+  const rtdbMock = createMockRtdb();
+  const { logger } = createMockLogger();
+
+  // Case 1: Legitimate DEAD_LETTER task for a CLOSING room after RTDB recovers
+  const validRoomId = 'room_dl_valid';
+  const validTaskId = buildCloseCleanupTaskId(validRoomId);
+  fsMock.seed(`watch_party_rooms/${validRoomId}`, {
+    roomCode: 'DLV234',
+    hostId: 'host_uid',
+    status: 'CLOSING',
+    cleanupGenerationSeq: 3,
+    participantCount: 1,
+  });
+  fsMock.seed(`watch_party_cleanup_tasks/${validTaskId}`, {
+    taskType: 'CLOSE_ROOM',
+    roomId: validRoomId,
+    status: 'DEAD_LETTER',
+    taskGeneration: 3,
+    attempts: 12,
+    eligibleAtMs: null,
+    lastError: 'RTDB_OUTAGE',
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${validRoomId}`, {
+    meta: { status: 'ACTIVE', hostId: 'host_uid' },
+    members: { host_uid: true },
+    playbackState: { commandSequence: 1 },
+  });
+
+  // Case 2: DEAD_LETTER CLOSE_ROOM whose room is ACTIVE -> MUST refuse & retire task
+  const activeRoomId = 'room_dl_active';
+  const activeTaskId = buildCloseCleanupTaskId(activeRoomId);
+  fsMock.seed(`watch_party_rooms/${activeRoomId}`, {
+    roomCode: 'DLA234',
+    hostId: 'host_uid',
+    status: 'ACTIVE',
+    participantCount: 2,
+  });
+  fsMock.seed(`watch_party_cleanup_tasks/${activeTaskId}`, {
+    taskType: 'CLOSE_ROOM',
+    roomId: activeRoomId,
+    status: 'DEAD_LETTER',
+    taskGeneration: 2,
+    attempts: 12,
+    eligibleAtMs: null,
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${activeRoomId}`, {
+    meta: { status: 'ACTIVE', hostId: 'host_uid' },
+    members: { host_uid: true, member_uid: true },
+    playbackState: { commandSequence: 2 },
+  });
+
+  // Case 3: DEAD_LETTER REVOKE_MEMBER (targetVersion=2) where member rejoined with v=6 -> MUST refuse
+  const memberRoomId = 'room_dl_member';
+  const memberTaskId = buildLeaveCleanupTaskId(memberRoomId, 'member_uid');
+  fsMock.seed(`watch_party_rooms/${memberRoomId}`, {
+    roomCode: 'DLM234',
+    hostId: 'host_uid',
+    status: 'ACTIVE',
+    participantCount: 2,
+    membershipSeq: 6,
+    rtdbCleanupPending: { member_uid: 2 },
+  });
+  fsMock.seed(`watch_party_rooms/${memberRoomId}/participants/member_uid`, {
+    role: 'MEMBER',
+    membershipVersion: 6,
+  });
+  fsMock.seed(`watch_party_cleanup_tasks/${memberTaskId}`, {
+    taskType: 'REVOKE_MEMBER',
+    roomId: memberRoomId,
+    uid: 'member_uid',
+    targetVersion: 2,
+    status: 'DEAD_LETTER',
+    taskGeneration: 2,
+    attempts: 12,
+    eligibleAtMs: null,
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${memberRoomId}`, {
+    meta: { status: 'ACTIVE', hostId: 'host_uid', memberVersions: { member_uid: 6 } },
+    members: { host_uid: true, member_uid: true },
+    playbackState: { commandSequence: 2 },
+  });
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  // Verify reprocessDeadLetterCleanupTask is NOT exported as a public HTTP endpoint in index.js
+  const indexExports = require('./index.js');
+  assert.equal(indexExports.reprocessDeadLetterCleanupTask, undefined);
+
+  // Rejects missing operatorId
+  await assert.rejects(
+    () => handlers.reprocessDeadLetterCleanupTask({ taskId: validTaskId, operatorId: '' }),
+    /INVALID_OPERATOR_ID/,
+  );
+
+  // Case 1 succeeds immediately with bumped generation
+  const res1 = await handlers.reprocessDeadLetterCleanupTask({
+    taskId: validTaskId,
+    operatorId: 'ops_admin_1',
+    executeImmediately: true,
+  });
+  assert.equal(res1.outcome, 'REARMED');
+  assert.equal(res1.taskGeneration, 4);
+  assert.equal(res1.executionSummary.succeeded, 1);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${validRoomId}`).status, 'CLOSED');
+  assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${validRoomId}`), undefined);
+  assert.equal(fsMock.docs.has(`watch_party_cleanup_tasks/${validTaskId}`), false);
+
+  // Case 2 refuses ACTIVE room & leaves room + RTDB intact
+  const res2 = await handlers.reprocessDeadLetterCleanupTask({
+    taskId: activeTaskId,
+    operatorId: 'ops_admin_1',
+    executeImmediately: true,
+  });
+  assert.equal(res2.outcome, 'SKIPPED_ACTIVE_ROOM');
+  assert.equal(res2.rearmed, false);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${activeRoomId}`).status, 'ACTIVE');
+  assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${activeRoomId}/members/host_uid`), true);
+  assert.equal(fsMock.docs.has(`watch_party_cleanup_tasks/${activeTaskId}`), false);
+
+  // Case 3 refuses superseded member & leaves v=6 membership intact
+  const res3 = await handlers.reprocessDeadLetterCleanupTask({
+    taskId: memberTaskId,
+    operatorId: 'ops_admin_1',
+    executeImmediately: true,
+  });
+  assert.equal(res3.outcome, 'SKIPPED_SUPERSEDED_MEMBER');
+  assert.equal(res3.rearmed, false);
+  assert.equal(
+    fsMock.docs.get(`watch_party_rooms/${memberRoomId}/participants/member_uid`).membershipVersion,
+    6,
+  );
+  assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${memberRoomId}/members/member_uid`), true);
+  assert.equal(fsMock.docs.has(`watch_party_cleanup_tasks/${memberTaskId}`), false);
+});
+
+test('backfillLegacyCleanupTasks safely upgrades missing eligibleAtMs/taskGeneration and dead-letters missing/invalid required fields', async () => {
+  const fsMock = createMockFirestore();
+  const rtdbMock = createMockRtdb();
+  const { logger, logs } = createMockLogger();
+
+  // Legacy valid task missing eligibleAtMs and taskGeneration
+  const legacyRoomId = 'room_legacy_bf';
+  const legacyTaskPath = `watch_party_cleanup_tasks/${buildCloseCleanupTaskId(legacyRoomId)}`;
+  fsMock.seed(`watch_party_rooms/${legacyRoomId}`, {
+    roomCode: 'LGC234',
+    hostId: 'host_uid',
+    status: 'CLOSING',
+    participantCount: 1,
+  });
+  fsMock.seed(legacyTaskPath, {
+    taskType: 'CLOSE_ROOM',
+    roomId: legacyRoomId,
+    status: 'PENDING',
+    attempts: 1,
+    nextAttemptAtMs: NOW_MS - 10_000,
+  });
+  rtdbMock.setAt(`watch_party_rtdb/rooms/${legacyRoomId}`, {
+    meta: { status: 'CLOSING', hostId: 'host_uid' },
+    playbackState: { commandSequence: 1 },
+  });
+
+  // Invalid REVOKE_MEMBER missing required targetVersion field
+  const missingVersionTaskPath = 'watch_party_cleanup_tasks/legacy_missing_version';
+  fsMock.seed(missingVersionTaskPath, {
+    taskType: 'REVOKE_MEMBER',
+    roomId: 'room_legacy_bf',
+    uid: 'member_uid',
+    status: 'PENDING',
+    attempts: 0,
+  });
+
+  assert.equal(isValidCleanupTaskPayload({ taskType: 'REVOKE_MEMBER', roomId: 'r1', uid: 'u1' }), false);
+  assert.equal(
+    isValidCleanupTaskPayload({ taskType: 'REVOKE_MEMBER', roomId: 'r1', uid: 'u1', targetVersion: -1 }),
+    false,
+  );
+  assert.equal(
+    isValidCleanupTaskPayload({ taskType: 'REVOKE_MEMBER', roomId: 'r1', uid: 'u1', targetVersion: 0 }),
+    true,
+  );
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  // Before backfill, legacy doc without eligibleAtMs is skipped by composite range query
+  const beforeRun = await handlers.processPendingCleanupTasks();
+  assert.equal(beforeRun.processed, 0);
+
+  // Bounded backfill upgrades valid legacy task and dead-letters missing-targetVersion task
+  const bfResult = await handlers.backfillLegacyCleanupTasks({ limit: 500 });
+  assert.equal(bfResult.scanned, 2);
+  assert.equal(bfResult.backfilled, 1);
+  assert.equal(bfResult.deadLettered, 1);
+
+  const upgraded = fsMock.docs.get(legacyTaskPath);
+  assert.equal(upgraded.eligibleAtMs, NOW_MS - 10_000);
+  assert.equal(upgraded.taskGeneration, 1);
+  assert.equal(fsMock.docs.get(missingVersionTaskPath).status, 'DEAD_LETTER');
+  assert.equal(
+    logs.error.some(
+      (e) =>
+        e.msg === 'WATCH_PARTY_CLEANUP_DEAD_LETTER' &&
+        e.meta.taskId === 'legacy_missing_version' &&
+        e.meta.reason === 'INVALID_TASK_PAYLOAD',
+    ),
+    true,
+  );
+
+  // After backfill, processPendingCleanupTasks picks up and completes the legacy task cleanly!
+  const afterRun = await handlers.processPendingCleanupTasks();
+  assert.equal(afterRun.processed, 1);
+  assert.equal(afterRun.succeeded, 1);
+  assert.equal(fsMock.docs.get(`watch_party_rooms/${legacyRoomId}`).status, 'CLOSED');
+  assert.equal(rtdbMock.getAt(`watch_party_rtdb/rooms/${legacyRoomId}`), undefined);
+});
+
+test('bounded query and retry cost holds when 25 tasks are in backoff and 0 tasks are ready', async () => {
+  const fsMock = createMockFirestore();
+  const rtdbMock = createMockRtdb();
+  const { logger } = createMockLogger();
+
+  for (let i = 1; i <= 25; i += 1) {
+    const roomId = `room_cost_${i}`;
+    fsMock.seed(`watch_party_cleanup_tasks/${buildCloseCleanupTaskId(roomId)}`, {
+      taskType: 'CLOSE_ROOM',
+      roomId,
+      status: 'PENDING',
+      taskGeneration: 1,
+      attempts: 4,
+      leaseOwner: null,
+      leaseExpiresAtMs: 0,
+      nextAttemptAtMs: NOW_MS + 240_000,
+      eligibleAtMs: NOW_MS + 240_000,
+    });
+  }
+  fsMock.resetWriteCount();
+  rtdbMock.resetMutationCount();
+
+  const handlers = createWatchPartyHandlers({
+    admin: createMockAdmin({}),
+    db: fsMock.db,
+    fieldValue: MOCK_FIELD_VALUE,
+    getRtdbOverride: () => rtdbMock.rtdb,
+    loggerOverride: logger,
+    clockMs: () => NOW_MS,
+  });
+
+  const summary = await handlers.processPendingCleanupTasks();
+  assert.equal(summary.processed, 0);
+  assert.equal(summary.claimed, 0);
+  assert.equal(fsMock.getQueryCount(), 1);
+  assert.equal(fsMock.getWriteCount(), 0);
+  assert.equal(rtdbMock.getMutationCount(), 0);
+});
+
 
 

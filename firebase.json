@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-soykenpl-53c6cd02-d945-4e02-aa9f-5926a37a6c5f",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "database": {

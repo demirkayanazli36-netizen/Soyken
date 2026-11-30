@@ -70,6 +70,66 @@ function computeCleanupBackoffMs(attempts) {
   );
 }
 
+/**
+ * Computes the single canonical eligibility timestamp used by the starvation-free
+ * Firestore composite index (`status ASC, eligibleAtMs ASC`).
+ * A task is eligible for pickup strictly when `eligibleAtMs <= nowMs`, meaning BOTH
+ * its exponential backoff (`nextAttemptAtMs`) AND any active worker lease (`leaseExpiresAtMs`)
+ * have elapsed.
+ */
+function computeEligibleAtMs(nextAttemptAtMs, leaseExpiresAtMs) {
+  const next = Number.isFinite(Number(nextAttemptAtMs)) ? Math.max(0, Number(nextAttemptAtMs)) : 0;
+  const lease = Number.isFinite(Number(leaseExpiresAtMs))
+    ? Math.max(0, Number(leaseExpiresAtMs))
+    : 0;
+  return Math.max(next, lease);
+}
+
+/**
+ * Collision-free deterministic document ID for CLOSE_ROOM cleanup tasks.
+ * Uses domain-separated SHA-256 so arbitrary safe roomIds (up to 128 chars) always produce
+ * a fixed-length 46-char Firestore ID that can never collide with leave tasks.
+ */
+function buildCloseCleanupTaskId(roomId) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`CLOSE_ROOM\0${String(roomId || '')}`)
+    .digest('hex')
+    .slice(0, 40);
+  return `close_${digest}`;
+}
+
+/**
+ * Collision-free deterministic document ID for REVOKE_MEMBER cleanup tasks.
+ * Uses null-byte delimited SHA-256 over (roomId, uid) so underscore-containing IDs such as
+ * ("a_b", "c") vs ("a", "b_c") can NEVER collide and length stays fixed at 46 chars.
+ */
+function buildLeaveCleanupTaskId(roomId, uid) {
+  const digest = crypto
+    .createHash('sha256')
+    .update(`REVOKE_MEMBER\0${String(roomId || '')}\0${String(uid || '')}`)
+    .digest('hex')
+    .slice(0, 40);
+  return `leave_${digest}`;
+}
+
+/**
+ * Validates required structural fields of a persisted cleanup task document.
+ */
+function isValidCleanupTaskPayload(task) {
+  if (!task || typeof task !== 'object') return false;
+  if (task.taskType === 'CLOSE_ROOM') {
+    return isValidSafeId(task.roomId);
+  }
+  if (task.taskType === 'REVOKE_MEMBER') {
+    if (!isValidSafeId(task.roomId) || !isValidSafeId(task.uid)) return false;
+    if (task.targetVersion === undefined || task.targetVersion === null) return false;
+    const version = Number(task.targetVersion);
+    return Number.isInteger(version) && version >= 0;
+  }
+  return false;
+}
+
 function generateRoomCode() {
   const alphabet = WATCH_PARTY_CONFIG.ROOM_CODE_ALPHABET;
   let code = '';
@@ -555,13 +615,77 @@ function createWatchPartyHandlers({
   function cleanupTaskRefForClose(roomId) {
     return db
       .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
-      .doc(`close_${roomId}`);
+      .doc(buildCloseCleanupTaskId(roomId));
   }
 
   function cleanupTaskRefForLeave(roomId, uid) {
     return db
       .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
-      .doc(`leave_${roomId}_${uid}`);
+      .doc(buildLeaveCleanupTaskId(roomId, uid));
+  }
+
+  function emitDeadLetterErrorLog({
+    taskId,
+    taskPath,
+    taskType,
+    roomId,
+    uid = null,
+    targetVersion = null,
+    taskGeneration = null,
+    attempts = 0,
+    reason,
+    lastError,
+    deadLetteredAtMs,
+  }) {
+    logger.error('WATCH_PARTY_CLEANUP_DEAD_LETTER', {
+      alertType: 'WATCH_PARTY_CLEANUP_DEAD_LETTER',
+      severity: 'ERROR',
+      taskId: taskId || null,
+      taskPath: taskPath || null,
+      taskType: taskType || null,
+      roomId: roomId || null,
+      uid: uid || null,
+      targetVersion: targetVersion ?? null,
+      taskGeneration: taskGeneration ?? null,
+      attempts,
+      maxAttempts: WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS,
+      reason,
+      lastError: typeof lastError === 'string' ? lastError.slice(0, 300) : null,
+      deadLetteredAtMs,
+    });
+  }
+
+  /**
+   * Verifies that a cleanup task document still exists, is PENDING, matches the caller's
+   * exact `taskGeneration` and `leaseOwner`, and has a non-expired lease (`leaseExpiresAtMs > nowMs`).
+   * Prevents stale/expired workers from recreating deleted tasks, clobbering newer leases,
+   * or deleting newer task generations.
+   */
+  function verifyTaskLeaseAndGeneration(taskSnap, { expectedLeaseOwner, expectedGeneration, nowMs }) {
+    if (!taskSnap || !taskSnap.exists) {
+      return { ok: false, reason: 'TASK_DELETED' };
+    }
+    const data = taskSnap.data() || {};
+    if (data.status !== 'PENDING') {
+      return { ok: false, reason: 'TASK_NOT_PENDING', data };
+    }
+    if (typeof expectedLeaseOwner !== 'string' || !expectedLeaseOwner.trim()) {
+      return { ok: false, reason: 'MISSING_LEASE_OWNER', data };
+    }
+    const safeExpectedGen = Number(expectedGeneration);
+    if (!Number.isInteger(safeExpectedGen) || safeExpectedGen <= 0) {
+      return { ok: false, reason: 'MISSING_TASK_GENERATION', data };
+    }
+    if (Number(data.taskGeneration || 0) !== safeExpectedGen) {
+      return { ok: false, reason: 'GENERATION_MISMATCH', data };
+    }
+    if (typeof data.leaseOwner !== 'string' || !data.leaseOwner || data.leaseOwner !== expectedLeaseOwner) {
+      return { ok: false, reason: 'LEASE_OWNER_MISMATCH', data };
+    }
+    if (typeof data.leaseExpiresAtMs !== 'number' || data.leaseExpiresAtMs <= nowMs) {
+      return { ok: false, reason: 'LEASE_EXPIRED', data };
+    }
+    return { ok: true, data };
   }
 
   async function recordCleanupTaskFailure(taskRef, err, context, extraFields = {}) {
@@ -571,59 +695,79 @@ function createWatchPartyHandlers({
       typeof extraFields.expectedLeaseOwner === 'string'
         ? extraFields.expectedLeaseOwner
         : null;
-    const sanitizedExtra = { ...extraFields };
-    delete sanitizedExtra.expectedLeaseOwner;
+    const expectedGeneration = Number(extraFields.expectedGeneration || 0);
+    const providedAttempts = Number(extraFields.attempts || 0);
 
+    let updated = false;
+    let skippedReason = null;
     let movedToDeadLetter = false;
-    let finalAttempts = 1;
+    let finalAttempts = 0;
+    let deadLetterPayload = null;
 
     try {
       await db.runTransaction(async (tx) => {
         const snap = await tx.get(taskRef);
-        const existing = snap.exists ? snap.data() || {} : {};
-        if (
-          expectedLeaseOwner &&
-          snap.exists &&
-          existing.leaseOwner &&
-          existing.leaseOwner !== expectedLeaseOwner
-        ) {
-          // Another worker already holds a newer lease; never clobber it.
+        const check = verifyTaskLeaseAndGeneration(snap, {
+          expectedLeaseOwner,
+          expectedGeneration,
+          nowMs,
+        });
+        if (!check.ok) {
+          skippedReason = check.reason;
           return;
         }
-        const attempts = Math.max(
-          1,
-          Number(sanitizedExtra.attempts || existing.attempts || 1),
-        );
+
+        const existing = check.data;
+        const attempts = Math.max(1, providedAttempts || Number(existing.attempts || 1));
         finalAttempts = attempts;
         const exhausted = attempts >= WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS;
         movedToDeadLetter = exhausted;
+        const nextAttemptAtMs = exhausted ? null : nowMs + computeCleanupBackoffMs(attempts);
 
-        tx.set(
-          taskRef,
-          {
-            ...sanitizedExtra,
+        // Strictly use tx.update (NEVER tx.set) so deleted tasks can NEVER be resurrected.
+        tx.update(taskRef, {
+          attempts,
+          status: exhausted ? 'DEAD_LETTER' : 'PENDING',
+          leaseOwner: null,
+          leaseExpiresAtMs: 0,
+          nextAttemptAtMs,
+          eligibleAtMs: exhausted ? null : nextAttemptAtMs,
+          deadLetteredAtMs: exhausted ? nowMs : existing.deadLetteredAtMs || null,
+          lastError: errMessage.slice(0, 300),
+          lastAttemptAtMs: nowMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        updated = true;
+
+        if (exhausted) {
+          deadLetterPayload = {
+            taskId: taskRef.id,
+            taskPath: taskRef.path,
+            taskType: existing.taskType || null,
+            roomId: existing.roomId || context?.roomId || null,
+            uid: existing.uid || context?.uid || null,
+            targetVersion: existing.targetVersion ?? null,
+            taskGeneration: existing.taskGeneration ?? expectedGeneration,
             attempts,
-            status: exhausted ? 'DEAD_LETTER' : 'PENDING',
-            leaseOwner: null,
-            leaseExpiresAtMs: 0,
-            nextAttemptAtMs: exhausted ? null : nowMs + computeCleanupBackoffMs(attempts),
-            deadLetteredAtMs: exhausted ? nowMs : existing.deadLetteredAtMs || null,
+            reason: 'MAX_ATTEMPTS_EXCEEDED',
             lastError: errMessage.slice(0, 300),
-            lastAttemptAtMs: nowMs,
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true },
-        );
+            deadLetteredAtMs: nowMs,
+          };
+        }
       });
 
-      if (movedToDeadLetter) {
-        logger.error('WatchParty cleanup task moved to DEAD_LETTER after max attempts', {
+      if (skippedReason) {
+        logger.warn('recordCleanupTaskFailure skipped due to stale/missing task lease or generation', {
           ...context,
           taskPath: taskRef.path,
-          attempts: finalAttempts,
-          maxAttempts: WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS,
-          lastError: errMessage.slice(0, 300),
+          skippedReason,
+          expectedLeaseOwner,
+          expectedGeneration,
         });
+      }
+
+      if (movedToDeadLetter && deadLetterPayload) {
+        emitDeadLetterErrorLog(deadLetterPayload);
       }
     } catch (metaErr) {
       logger.error('WatchParty cleanup task failure metadata write failed', {
@@ -634,7 +778,7 @@ function createWatchPartyHandlers({
       });
     }
 
-    return { movedToDeadLetter, attempts: finalAttempts };
+    return { updated, skippedReason, movedToDeadLetter, attempts: finalAttempts };
   }
 
   /**
@@ -666,15 +810,38 @@ function createWatchPartyHandlers({
 
   /**
    * Finalizes a room from `CLOSING` -> `CLOSED` in Firestore ONLY AFTER RTDB access has been
-   * revoked and purged. Also guards room-code deletion with `roomId` ownership and clears the
-   * durable close cleanup task atomically.
+   * revoked and purged, AND ONLY IF the caller still holds the exact active lease and task
+   * generation inside the Firestore transaction.
+   * Also guards room-code deletion with `roomId` ownership and never mutates an `ACTIVE` room.
    */
-  async function finalizeRoomCloseInFirestore(roomId) {
+  async function finalizeRoomCloseInFirestore(
+    roomId,
+    { expectedLeaseOwner, expectedGeneration, taskRef = null } = {},
+  ) {
     const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
-    const closeTaskRef = cleanupTaskRefForClose(roomId);
+    const closeTaskRef = taskRef || cleanupTaskRefForClose(roomId);
+    const nowMs = clockMs();
 
-    await db.runTransaction(async (tx) => {
+    const result = await db.runTransaction(async (tx) => {
       const [roomSnap, taskSnap] = await Promise.all([tx.get(roomRef), tx.get(closeTaskRef)]);
+      const check = verifyTaskLeaseAndGeneration(taskSnap, {
+        expectedLeaseOwner,
+        expectedGeneration,
+        nowMs,
+      });
+      if (!check.ok) {
+        return { finalized: false, reason: check.reason };
+      }
+
+      if (roomSnap.exists) {
+        const roomData = roomSnap.data();
+        if (roomData.status !== 'CLOSING' && roomData.status !== 'CLOSED') {
+          // Never finalize or touch an ACTIVE room from a stale task
+          tx.delete(closeTaskRef);
+          return { finalized: false, reason: 'ROOM_ACTIVE_STALE_TASK' };
+        }
+      }
+
       let codeRef = null;
       let codeSnap = null;
       if (roomSnap.exists && roomSnap.data()?.roomCode) {
@@ -686,25 +853,66 @@ function createWatchPartyHandlers({
 
       if (roomSnap.exists) {
         const roomData = roomSnap.data();
-        if (roomData.status === 'CLOSING' || roomData.status === 'CLOSED') {
-          tx.update(roomRef, {
-            status: 'CLOSED',
-            closedAt: roomData.closedAt || FieldValue.serverTimestamp(),
-            rtdbCleanupState: 'COMPLETED',
-            rtdbCleanupPending: {},
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
+        tx.update(roomRef, {
+          status: 'CLOSED',
+          closedAt: roomData.closedAt || FieldValue.serverTimestamp(),
+          rtdbCleanupState: 'COMPLETED',
+          rtdbCleanupPending: {},
+          updatedAt: FieldValue.serverTimestamp(),
+        });
       }
 
       if (codeRef && codeSnap && codeSnap.exists && codeSnap.data()?.roomId === roomId) {
         tx.delete(codeRef);
       }
 
-      if (taskSnap.exists) {
-        tx.delete(closeTaskRef);
-      }
+      tx.delete(closeTaskRef);
+      return { finalized: true, reason: null };
     });
+
+    if (!result.finalized) {
+      logger.warn('finalizeRoomCloseInFirestore aborted without mutation', {
+        roomId,
+        taskPath: closeTaskRef.path,
+        reason: result.reason,
+        expectedLeaseOwner: expectedLeaseOwner || null,
+        expectedGeneration: expectedGeneration || null,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Retires a stale cleanup task ONLY IF the caller still owns its exact active lease
+   * and task generation.
+   */
+  async function retireStaleCleanupTaskInFirestore(
+    taskRef,
+    { expectedLeaseOwner, expectedGeneration } = {},
+  ) {
+    const nowMs = clockMs();
+    const result = await db.runTransaction(async (tx) => {
+      const taskSnap = await tx.get(taskRef);
+      const check = verifyTaskLeaseAndGeneration(taskSnap, {
+        expectedLeaseOwner,
+        expectedGeneration,
+        nowMs,
+      });
+      if (!check.ok) {
+        return { retired: false, reason: check.reason };
+      }
+      tx.delete(taskRef);
+      return { retired: true, reason: null };
+    });
+    if (!result.retired) {
+      logger.warn('retireStaleCleanupTaskInFirestore aborted without deletion', {
+        taskPath: taskRef.path,
+        reason: result.reason,
+        expectedLeaseOwner: expectedLeaseOwner || null,
+        expectedGeneration: expectedGeneration || null,
+      });
+    }
+    return result;
   }
 
   /**
@@ -779,16 +987,38 @@ function createWatchPartyHandlers({
   }
 
   /**
-   * Clears pending leave cleanup state in Firestore ONLY IF no newer leave version has superseded
-   * `targetVersion`.
+   * Clears pending leave cleanup state in Firestore ONLY IF:
+   * - The caller still holds the exact active lease and `taskGeneration` on `leaveTaskRef`, AND
+   * - No newer leave version has superseded `targetVersion`.
+   * Never deletes a newer task generation or clears a newer `rtdbCleanupPending[uid]` version.
    */
-  async function finalizeMemberLeaveInFirestore(roomId, uid, targetVersion) {
+  async function finalizeMemberLeaveInFirestore(
+    roomId,
+    uid,
+    targetVersion,
+    { expectedLeaseOwner, expectedGeneration, taskRef = null } = {},
+  ) {
     const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(roomId);
-    const leaveTaskRef = cleanupTaskRefForLeave(roomId, uid);
+    const leaveTaskRef = taskRef || cleanupTaskRefForLeave(roomId, uid);
     const safeTargetVersion = Number.isFinite(Number(targetVersion)) ? Number(targetVersion) : 0;
+    const nowMs = clockMs();
 
-    await db.runTransaction(async (tx) => {
+    const result = await db.runTransaction(async (tx) => {
       const [roomSnap, taskSnap] = await Promise.all([tx.get(roomRef), tx.get(leaveTaskRef)]);
+      const check = verifyTaskLeaseAndGeneration(taskSnap, {
+        expectedLeaseOwner,
+        expectedGeneration,
+        nowMs,
+      });
+      if (!check.ok) {
+        return { finalized: false, reason: check.reason };
+      }
+
+      const taskVersion = Number(check.data.targetVersion || 0);
+      if (taskVersion > safeTargetVersion) {
+        return { finalized: false, reason: 'TASK_VERSION_SUPERSEDED' };
+      }
+
       if (roomSnap.exists) {
         const pending = { ...(roomSnap.data()?.rtdbCleanupPending || {}) };
         const storedVal = pending[uid];
@@ -802,13 +1032,23 @@ function createWatchPartyHandlers({
           });
         }
       }
-      if (taskSnap.exists) {
-        const taskVersion = Number(taskSnap.data()?.targetVersion || 0);
-        if (taskVersion <= safeTargetVersion) {
-          tx.delete(leaveTaskRef);
-        }
-      }
+
+      tx.delete(leaveTaskRef);
+      return { finalized: true, reason: null };
     });
+
+    if (!result.finalized) {
+      logger.warn('finalizeMemberLeaveInFirestore aborted without mutation', {
+        roomId,
+        uid,
+        targetVersion: safeTargetVersion,
+        taskPath: leaveTaskRef.path,
+        reason: result.reason,
+        expectedLeaseOwner: expectedLeaseOwner || null,
+        expectedGeneration: expectedGeneration || null,
+      });
+    }
+    return result;
   }
 
   async function rollbackNewMemberFromFirestore(roomId, uid, expectedVersion = null) {
@@ -1540,16 +1780,29 @@ function createWatchPartyHandlers({
         if (shouldClose) {
           const alreadyFinalizedClosed =
             roomData.status === 'CLOSED' && !closeTaskSnap.exists;
+          let inlineLeaseOwner = null;
+          let taskGeneration = 0;
+          let attempts = 0;
 
           if (!alreadyFinalizedClosed) {
+            const nowMs = clockMs();
+            const existingCloseGen = Number(
+              closeTaskSnap.exists ? closeTaskSnap.data()?.taskGeneration || 0 : 0,
+            );
+            taskGeneration =
+              Math.max(Number(roomData.cleanupGenerationSeq || 0), existingCloseGen) + 1;
+            inlineLeaseOwner = `inline_leave_close_${uid}_${crypto.randomBytes(6).toString('hex')}`;
+            const leaseExpiresAtMs = nowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS;
+            attempts = Number(closeTaskSnap.exists ? closeTaskSnap.data()?.attempts || 0 : 0) + 1;
+
             tx.update(roomRef, {
               status: 'CLOSING',
               participantCount: nextCount,
+              cleanupGenerationSeq: taskGeneration,
               closingAt: roomData.closingAt || FieldValue.serverTimestamp(),
               rtdbCleanupState: 'PENDING',
               updatedAt: FieldValue.serverTimestamp(),
             });
-            const nowMs = clockMs();
             tx.set(
               closeTaskRef,
               {
@@ -1557,10 +1810,12 @@ function createWatchPartyHandlers({
                 roomId,
                 requestedBy: uid,
                 status: 'PENDING',
-                attempts: Number(closeTaskSnap.exists ? closeTaskSnap.data()?.attempts || 0 : 0) + 1,
-                leaseOwner: `inline_leave_close_${uid}`,
-                leaseExpiresAtMs: nowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS,
+                taskGeneration,
+                attempts,
+                leaseOwner: inlineLeaseOwner,
+                leaseExpiresAtMs,
                 nextAttemptAtMs: 0,
+                eligibleAtMs: computeEligibleAtMs(0, leaseExpiresAtMs),
                 createdAt:
                   (closeTaskSnap.exists && closeTaskSnap.data()?.createdAt) ||
                   FieldValue.serverTimestamp(),
@@ -1581,7 +1836,11 @@ function createWatchPartyHandlers({
           return {
             status: 'OK',
             roomClosed: true,
+            alreadyFinalizedClosed,
             targetVersion: 0,
+            inlineLeaseOwner,
+            taskGeneration,
+            attempts,
           };
         }
 
@@ -1596,14 +1855,24 @@ function createWatchPartyHandlers({
                 fallbackPendingVersion,
             );
 
+        const leaveNowMs = clockMs();
+        const existingLeaveGen = Number(
+          leaveTaskSnap.exists ? leaveTaskSnap.data()?.taskGeneration || 0 : 0,
+        );
+        const taskGeneration =
+          Math.max(Number(roomData.cleanupGenerationSeq || 0), existingLeaveGen) + 1;
+        const inlineLeaseOwner = `inline_leave_${uid}_${crypto.randomBytes(6).toString('hex')}`;
+        const leaseExpiresAtMs = leaveNowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS;
+        const attempts = Number(leaveTaskSnap.exists ? leaveTaskSnap.data()?.attempts || 0 : 0) + 1;
+
         const nextPendingMap = { ...pendingCleanupMap, [uid]: targetVersion };
         tx.update(roomRef, {
           participantCount: nextCount,
+          cleanupGenerationSeq: taskGeneration,
           rtdbCleanupPending: nextPendingMap,
           updatedAt: FieldValue.serverTimestamp(),
         });
 
-        const leaveNowMs = clockMs();
         tx.set(
           leaveTaskRef,
           {
@@ -1612,10 +1881,12 @@ function createWatchPartyHandlers({
             uid,
             targetVersion,
             status: 'PENDING',
-            attempts: Number(leaveTaskSnap.exists ? leaveTaskSnap.data()?.attempts || 0 : 0) + 1,
-            leaseOwner: `inline_leave_${uid}`,
-            leaseExpiresAtMs: leaveNowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS,
+            taskGeneration,
+            attempts,
+            leaseOwner: inlineLeaseOwner,
+            leaseExpiresAtMs,
             nextAttemptAtMs: 0,
+            eligibleAtMs: computeEligibleAtMs(0, leaseExpiresAtMs),
             createdAt:
               (leaveTaskSnap.exists && leaveTaskSnap.data()?.createdAt) ||
               FieldValue.serverTimestamp(),
@@ -1627,7 +1898,11 @@ function createWatchPartyHandlers({
         return {
           status: 'OK',
           roomClosed: false,
+          alreadyFinalizedClosed: false,
           targetVersion,
+          inlineLeaseOwner,
+          taskGeneration,
+          attempts,
         };
       });
 
@@ -1662,16 +1937,23 @@ function createWatchPartyHandlers({
           targetVersion: outcome.targetVersion,
           message: rtdbErr?.message || String(rtdbErr),
         });
-        await recordCleanupTaskFailure(
-          outcome.roomClosed ? closeTaskRef : leaveTaskRef,
-          rtdbErr,
-          {
-            action: 'leaveWatchPartyRoom',
-            roomId,
-            uid,
-            roomClosed: outcome.roomClosed,
-          },
-        );
+        if (!outcome.alreadyFinalizedClosed) {
+          await recordCleanupTaskFailure(
+            outcome.roomClosed ? closeTaskRef : leaveTaskRef,
+            rtdbErr,
+            {
+              action: 'leaveWatchPartyRoom',
+              roomId,
+              uid,
+              roomClosed: outcome.roomClosed,
+            },
+            {
+              expectedLeaseOwner: outcome.inlineLeaseOwner,
+              expectedGeneration: outcome.taskGeneration,
+              attempts: outcome.attempts,
+            },
+          );
+        }
         res.status(500).json({
           error: 'LEAVE_ROOM_FAILED',
           cleanupPending: true,
@@ -1682,9 +1964,19 @@ function createWatchPartyHandlers({
 
       // Phase 3: Finalize Firestore only after RTDB access revocation succeeded
       if (outcome.roomClosed) {
-        await finalizeRoomCloseInFirestore(roomId);
+        if (!outcome.alreadyFinalizedClosed) {
+          await finalizeRoomCloseInFirestore(roomId, {
+            expectedLeaseOwner: outcome.inlineLeaseOwner,
+            expectedGeneration: outcome.taskGeneration,
+            taskRef: closeTaskRef,
+          });
+        }
       } else {
-        await finalizeMemberLeaveInFirestore(roomId, uid, outcome.targetVersion);
+        await finalizeMemberLeaveInFirestore(roomId, uid, outcome.targetVersion, {
+          expectedLeaseOwner: outcome.inlineLeaseOwner,
+          expectedGeneration: outcome.taskGeneration,
+          taskRef: leaveTaskRef,
+        });
       }
 
       res.status(200).json({ ok: true, roomClosed: outcome.roomClosed });
@@ -1761,14 +2053,28 @@ function createWatchPartyHandlers({
           codeSnap = await tx.get(codeRef);
         }
 
+        let inlineLeaseOwner = null;
+        let taskGeneration = 0;
+        let attempts = 0;
+
         if (!alreadyClosed) {
+          const closeNowMs = clockMs();
+          const existingCloseGen = Number(
+            closeTaskSnap.exists ? closeTaskSnap.data()?.taskGeneration || 0 : 0,
+          );
+          taskGeneration =
+            Math.max(Number(roomData.cleanupGenerationSeq || 0), existingCloseGen) + 1;
+          inlineLeaseOwner = `inline_close_${uid}_${crypto.randomBytes(6).toString('hex')}`;
+          const leaseExpiresAtMs = closeNowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS;
+          attempts = Number(closeTaskSnap.exists ? closeTaskSnap.data()?.attempts || 0 : 0) + 1;
+
           tx.update(roomRef, {
             status: 'CLOSING',
+            cleanupGenerationSeq: taskGeneration,
             closingAt: roomData.closingAt || FieldValue.serverTimestamp(),
             rtdbCleanupState: 'PENDING',
             updatedAt: FieldValue.serverTimestamp(),
           });
-          const closeNowMs = clockMs();
           tx.set(
             closeTaskRef,
             {
@@ -1776,10 +2082,12 @@ function createWatchPartyHandlers({
               roomId,
               requestedBy: uid,
               status: 'PENDING',
-              attempts: Number(closeTaskSnap.exists ? closeTaskSnap.data()?.attempts || 0 : 0) + 1,
-              leaseOwner: `inline_close_${uid}`,
-              leaseExpiresAtMs: closeNowMs + WATCH_PARTY_CONFIG.CLEANUP_INLINE_LEASE_TTL_MS,
+              taskGeneration,
+              attempts,
+              leaseOwner: inlineLeaseOwner,
+              leaseExpiresAtMs,
               nextAttemptAtMs: 0,
+              eligibleAtMs: computeEligibleAtMs(0, leaseExpiresAtMs),
               createdAt:
                 (closeTaskSnap.exists && closeTaskSnap.data()?.createdAt) ||
                 FieldValue.serverTimestamp(),
@@ -1794,7 +2102,7 @@ function createWatchPartyHandlers({
           tx.delete(codeRef);
         }
 
-        return { status: 'OK', alreadyClosed };
+        return { status: 'OK', alreadyClosed, inlineLeaseOwner, taskGeneration, attempts };
       });
 
       if (outcome.status === 'NOT_FOUND') {
@@ -1818,11 +2126,22 @@ function createWatchPartyHandlers({
           uid,
           message: rtdbErr?.message || String(rtdbErr),
         });
-        await recordCleanupTaskFailure(closeTaskRef, rtdbErr, {
-          action: 'closeWatchPartyRoom',
-          roomId,
-          uid,
-        });
+        if (!outcome.alreadyClosed) {
+          await recordCleanupTaskFailure(
+            closeTaskRef,
+            rtdbErr,
+            {
+              action: 'closeWatchPartyRoom',
+              roomId,
+              uid,
+            },
+            {
+              expectedLeaseOwner: outcome.inlineLeaseOwner,
+              expectedGeneration: outcome.taskGeneration,
+              attempts: outcome.attempts,
+            },
+          );
+        }
         res.status(500).json({
           error: 'CLOSE_ROOM_FAILED',
           cleanupPending: true,
@@ -1833,7 +2152,11 @@ function createWatchPartyHandlers({
 
       // Phase 3: Finalize Firestore room to CLOSED and remove durable cleanup task
       if (!outcome.alreadyClosed) {
-        await finalizeRoomCloseInFirestore(roomId);
+        await finalizeRoomCloseInFirestore(roomId, {
+          expectedLeaseOwner: outcome.inlineLeaseOwner,
+          expectedGeneration: outcome.taskGeneration,
+          taskRef: closeTaskRef,
+        });
       }
 
       res.status(200).json({ ok: true, alreadyClosed: outcome.alreadyClosed });
@@ -2180,19 +2503,220 @@ function createWatchPartyHandlers({
   };
 
   /**
-   * Idempotent, concurrency-safe durable cleanup reconciler for `watch_party_cleanup_tasks`.
+   * Executes a single claimed cleanup task using strict lease + generation fencing on
+   * both RTDB and Firestore finalize/failure paths.
+   */
+  async function executeClaimedCleanupTask({ rtdb, taskRef, task, activeWorkerId, summary }) {
+    const leaseOpts = {
+      expectedLeaseOwner: activeWorkerId,
+      expectedGeneration: task.taskGeneration,
+      taskRef,
+    };
+
+    try {
+      if (task.taskType === 'CLOSE_ROOM') {
+        const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
+        const roomSnap = await roomRef.get();
+        const roomStatus = roomSnap.exists ? roomSnap.data()?.status : null;
+        if (roomSnap.exists && roomStatus !== 'CLOSING' && roomStatus !== 'CLOSED') {
+          // Never close or revoke an ACTIVE (or non-closing) room from a stale task
+          const retireRes = await retireStaleCleanupTaskInFirestore(taskRef, leaseOpts);
+          if (retireRes.retired) {
+            summary.skippedStale += 1;
+          } else {
+            summary.skippedLeaseLost += 1;
+          }
+          return;
+        }
+        await revokeRoomRtdbAccess(rtdb, task.roomId);
+        const fin = await finalizeRoomCloseInFirestore(task.roomId, leaseOpts);
+        if (fin.finalized) {
+          summary.succeeded += 1;
+        } else if (fin.reason === 'ROOM_ACTIVE_STALE_TASK') {
+          summary.skippedStale += 1;
+        } else {
+          summary.skippedLeaseLost += 1;
+        }
+      } else if (task.taskType === 'REVOKE_MEMBER') {
+        const targetVersion = Number(task.targetVersion);
+        const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
+        const participantRef = roomRef
+          .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
+          .doc(task.uid);
+        const memberSnap = await participantRef.get();
+
+        if (
+          memberSnap.exists &&
+          Number(memberSnap.data()?.membershipVersion || 0) > targetVersion
+        ) {
+          // User already rejoined with a strictly newer version; retire stale task safely
+          const fin = await finalizeMemberLeaveInFirestore(
+            task.roomId,
+            task.uid,
+            targetVersion,
+            leaseOpts,
+          );
+          if (fin.finalized) {
+            summary.skippedStale += 1;
+          } else {
+            summary.skippedLeaseLost += 1;
+          }
+          return;
+        }
+
+        const revokeRes = await revokeMemberRtdbAccess(
+          rtdb,
+          task.roomId,
+          task.uid,
+          targetVersion,
+        );
+        const fin = await finalizeMemberLeaveInFirestore(
+          task.roomId,
+          task.uid,
+          targetVersion,
+          leaseOpts,
+        );
+        if (!fin.finalized) {
+          summary.skippedLeaseLost += 1;
+        } else if (revokeRes.outcome === 'STALE_SUPERSEDED') {
+          summary.skippedStale += 1;
+        } else {
+          summary.succeeded += 1;
+        }
+      }
+    } catch (taskErr) {
+      summary.failed += 1;
+      summary.errors.push({
+        taskId: taskRef.id,
+        message: taskErr?.message || String(taskErr),
+      });
+      logger.error('processPendingCleanupTasks failed to process task', {
+        taskId: taskRef.id,
+        taskType: task.taskType || null,
+        roomId: task.roomId || null,
+        taskGeneration: task.taskGeneration,
+        attempts: task.attempts,
+        message: taskErr?.message || String(taskErr),
+      });
+      const failureOutcome = await recordCleanupTaskFailure(
+        taskRef,
+        taskErr,
+        {
+          action: 'processPendingCleanupTasks',
+          taskId: taskRef.id,
+          roomId: task.roomId || null,
+          uid: task.uid || null,
+        },
+        {
+          attempts: task.attempts,
+          expectedLeaseOwner: activeWorkerId,
+          expectedGeneration: task.taskGeneration,
+        },
+      );
+      if (failureOutcome.movedToDeadLetter) {
+        summary.deadLettered += 1;
+      } else if (failureOutcome.skippedReason) {
+        summary.skippedLeaseLost += 1;
+      }
+    }
+  }
+
+  /**
+   * Atomically claims a single PENDING cleanup task via Firestore transaction using
+   * `tx.update` (NEVER `tx.set`), enforcing payload validation, retry cap (`DEAD_LETTER`),
+   * lease expiry, backoff, and monotonic `taskGeneration`.
+   */
+  async function claimCleanupTaskInFirestore(taskRef, activeWorkerId, nowMs) {
+    return db.runTransaction(async (tx) => {
+      const snap = await tx.get(taskRef);
+      if (!snap.exists) {
+        return { outcome: 'GONE' };
+      }
+      const current = snap.data() || {};
+      if (current.status !== 'PENDING') {
+        return { outcome: 'NOT_PENDING' };
+      }
+      if (
+        typeof current.leaseExpiresAtMs === 'number' &&
+        current.leaseExpiresAtMs > nowMs
+      ) {
+        return { outcome: 'LOCKED' };
+      }
+      if (
+        typeof current.nextAttemptAtMs === 'number' &&
+        current.nextAttemptAtMs > nowMs
+      ) {
+        return { outcome: 'BACKOFF' };
+      }
+
+      if (!isValidCleanupTaskPayload(current)) {
+        tx.update(taskRef, {
+          status: 'DEAD_LETTER',
+          leaseOwner: null,
+          leaseExpiresAtMs: 0,
+          nextAttemptAtMs: null,
+          eligibleAtMs: null,
+          deadLetteredAtMs: nowMs,
+          lastError: 'INVALID_CLEANUP_TASK_PAYLOAD',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return { outcome: 'INVALID_DEAD_LETTER', task: current };
+      }
+
+      const currentAttempts = Number(current.attempts || 0);
+      if (currentAttempts >= WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS) {
+        tx.update(taskRef, {
+          status: 'DEAD_LETTER',
+          leaseOwner: null,
+          leaseExpiresAtMs: 0,
+          nextAttemptAtMs: null,
+          eligibleAtMs: null,
+          deadLetteredAtMs: nowMs,
+          lastError: current.lastError || 'MAX_CLEANUP_ATTEMPTS_EXCEEDED',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return { outcome: 'EXHAUSTED_DEAD_LETTER', task: current };
+      }
+
+      const nextAttempts = currentAttempts + 1;
+      const leaseExpiresAtMs = nowMs + WATCH_PARTY_CONFIG.CLEANUP_LEASE_TTL_MS;
+      const taskGeneration =
+        Number.isInteger(Number(current.taskGeneration)) && Number(current.taskGeneration) > 0
+          ? Number(current.taskGeneration)
+          : 1;
+
+      tx.update(taskRef, {
+        leaseOwner: activeWorkerId,
+        leaseExpiresAtMs,
+        eligibleAtMs: computeEligibleAtMs(current.nextAttemptAtMs, leaseExpiresAtMs),
+        taskGeneration,
+        attempts: nextAttempts,
+        lastAttemptAtMs: nowMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return {
+        outcome: 'CLAIMED',
+        task: { ...current, attempts: nextAttempts, taskGeneration },
+      };
+    });
+  }
+
+  /**
+   * Starvation-free, idempotent, concurrency-safe durable cleanup reconciler for
+   * `watch_party_cleanup_tasks`.
    *
    * Safety & cost guarantees:
-   * - Single bounded Firestore query (`where('status', '==', 'PENDING').limit(effectiveLimit)`):
-   *   requires ONLY Firestore's built-in single-field index on `status` (ZERO composite indexes)
-   *   and executes 1 read / 0 writes / 0 RTDB calls when the queue is empty.
-   * - Transactional per-task lease (`leaseOwner`, `leaseExpiresAtMs`): concurrent runs cannot
-   *   double-process the same task; crashed workers automatically expire after 90s.
+   * - Single bounded composite-index query:
+   *     `where('status', '==', 'PENDING').where('eligibleAtMs', '<=', nowMs).orderBy('eligibleAtMs', 'asc').limit(effectiveLimit)`
+   *   Backoff and actively-leased tasks have `eligibleAtMs > nowMs`, so they NEVER fill the
+   *   query window and NEVER starve ready tasks. Idle runs cost strictly 1 Firestore read,
+   *   0 writes, and 0 RTDB calls.
+   * - Transactional per-task lease + `taskGeneration` (`tx.update` only): concurrent runs
+   *   cannot double-process, deleted tasks can NEVER be resurrected, and expired/stale workers
+   *   cannot clobber newer leases or newer task generations.
    * - Bounded retries & capped exponential backoff: tasks exceeding `CLEANUP_MAX_ATTEMPTS` (12)
-   *   or carrying malformed payloads move to terminal `status: 'DEAD_LETTER'` so retries and
-   *   costs are strictly bounded.
-   * - Active-room & newer-rejoin fencing: NEVER closes an `ACTIVE` room and NEVER revokes a
-   *   member whose `membershipVersion > targetVersion`.
+   *   or carrying invalid/missing required fields move to terminal `status: 'DEAD_LETTER'`
+   *   with a structured `ERROR` log (`WATCH_PARTY_CLEANUP_DEAD_LETTER`).
    */
   async function processPendingCleanupTasks({
     limit = WATCH_PARTY_CONFIG.CLEANUP_BATCH_LIMIT,
@@ -2215,7 +2739,7 @@ function createWatchPartyHandlers({
     const activeWorkerId =
       typeof workerId === 'string' && workerId.trim()
         ? workerId.trim()
-        : `reconciler_${clockMs()}_${crypto.randomBytes(4).toString('hex')}`;
+        : `reconciler_${clockMs()}_${crypto.randomBytes(6).toString('hex')}`;
 
     const summary = {
       processed: 0,
@@ -2224,14 +2748,18 @@ function createWatchPartyHandlers({
       skippedStale: 0,
       skippedLocked: 0,
       skippedBackoff: 0,
+      skippedLeaseLost: 0,
       deadLettered: 0,
       failed: 0,
       errors: [],
     };
 
+    const queryNowMs = clockMs();
     const pendingSnap = await db
       .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
       .where('status', '==', 'PENDING')
+      .where('eligibleAtMs', '<=', queryNowMs)
+      .orderBy('eligibleAtMs', 'asc')
       .limit(effectiveLimit)
       .get();
 
@@ -2245,7 +2773,7 @@ function createWatchPartyHandlers({
       const initialTask = taskDoc.data() || {};
       const nowMs = clockMs();
 
-      // Fast-path pre-checks avoid unnecessary transactions when locked or in backoff
+      // Defensive fast-path pre-checks if a task became locked/backed off right after query
       if (
         typeof initialTask.leaseExpiresAtMs === 'number' &&
         initialTask.leaseExpiresAtMs > nowMs
@@ -2265,90 +2793,9 @@ function createWatchPartyHandlers({
         .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
         .doc(taskDoc.id);
 
-      // Atomically claim a per-task lease and enforce retry cap / payload validity
       let claimResult;
       try {
-        claimResult = await db.runTransaction(async (tx) => {
-          const snap = await tx.get(taskRef);
-          if (!snap.exists) {
-            return { outcome: 'GONE' };
-          }
-          const current = snap.data() || {};
-          if (current.status !== 'PENDING') {
-            return { outcome: 'NOT_PENDING' };
-          }
-          if (
-            typeof current.leaseExpiresAtMs === 'number' &&
-            current.leaseExpiresAtMs > nowMs
-          ) {
-            return { outcome: 'LOCKED' };
-          }
-          if (
-            typeof current.nextAttemptAtMs === 'number' &&
-            current.nextAttemptAtMs > nowMs
-          ) {
-            return { outcome: 'BACKOFF' };
-          }
-
-          const isCloseTask =
-            current.taskType === 'CLOSE_ROOM' && isValidSafeId(current.roomId);
-          const isRevokeTask =
-            current.taskType === 'REVOKE_MEMBER' &&
-            isValidSafeId(current.roomId) &&
-            isValidSafeId(current.uid);
-
-          if (!isCloseTask && !isRevokeTask) {
-            tx.set(
-              taskRef,
-              {
-                status: 'DEAD_LETTER',
-                leaseOwner: null,
-                leaseExpiresAtMs: 0,
-                nextAttemptAtMs: null,
-                deadLetteredAtMs: nowMs,
-                lastError: 'INVALID_CLEANUP_TASK_PAYLOAD',
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-            return { outcome: 'INVALID_DEAD_LETTER', task: current };
-          }
-
-          const currentAttempts = Number(current.attempts || 0);
-          if (currentAttempts >= WATCH_PARTY_CONFIG.CLEANUP_MAX_ATTEMPTS) {
-            tx.set(
-              taskRef,
-              {
-                status: 'DEAD_LETTER',
-                leaseOwner: null,
-                leaseExpiresAtMs: 0,
-                nextAttemptAtMs: null,
-                deadLetteredAtMs: nowMs,
-                lastError: current.lastError || 'MAX_CLEANUP_ATTEMPTS_EXCEEDED',
-                updatedAt: FieldValue.serverTimestamp(),
-              },
-              { merge: true },
-            );
-            return { outcome: 'EXHAUSTED_DEAD_LETTER', task: current };
-          }
-
-          const nextAttempts = currentAttempts + 1;
-          tx.set(
-            taskRef,
-            {
-              leaseOwner: activeWorkerId,
-              leaseExpiresAtMs: nowMs + WATCH_PARTY_CONFIG.CLEANUP_LEASE_TTL_MS,
-              attempts: nextAttempts,
-              lastAttemptAtMs: nowMs,
-              updatedAt: FieldValue.serverTimestamp(),
-            },
-            { merge: true },
-          );
-          return {
-            outcome: 'CLAIMED',
-            task: { ...current, attempts: nextAttempts },
-          };
-        });
+        claimResult = await claimCleanupTaskInFirestore(taskRef, activeWorkerId, nowMs);
       } catch (claimErr) {
         summary.failed += 1;
         summary.errors.push({
@@ -2375,104 +2822,323 @@ function createWatchPartyHandlers({
       }
       if (claimResult.outcome === 'INVALID_DEAD_LETTER') {
         summary.deadLettered += 1;
-        logger.warn('processPendingCleanupTasks moved invalid cleanup task to DEAD_LETTER', {
+        emitDeadLetterErrorLog({
           taskId: taskDoc.id,
+          taskPath: taskRef.path,
           taskType: claimResult.task?.taskType || null,
+          roomId: claimResult.task?.roomId || null,
+          uid: claimResult.task?.uid || null,
+          targetVersion: claimResult.task?.targetVersion ?? null,
+          taskGeneration: claimResult.task?.taskGeneration ?? null,
+          attempts: Number(claimResult.task?.attempts || 0),
+          reason: 'INVALID_TASK_PAYLOAD',
+          lastError: 'INVALID_CLEANUP_TASK_PAYLOAD',
+          deadLetteredAtMs: nowMs,
         });
         continue;
       }
       if (claimResult.outcome === 'EXHAUSTED_DEAD_LETTER') {
         summary.deadLettered += 1;
-        logger.error('processPendingCleanupTasks moved exhausted task to DEAD_LETTER', {
+        emitDeadLetterErrorLog({
           taskId: taskDoc.id,
+          taskPath: taskRef.path,
           taskType: claimResult.task?.taskType || null,
           roomId: claimResult.task?.roomId || null,
-          attempts: claimResult.task?.attempts || 0,
+          uid: claimResult.task?.uid || null,
+          targetVersion: claimResult.task?.targetVersion ?? null,
+          taskGeneration: claimResult.task?.taskGeneration ?? null,
+          attempts: Number(claimResult.task?.attempts || 0),
+          reason: 'MAX_ATTEMPTS_EXCEEDED',
+          lastError: claimResult.task?.lastError || 'MAX_CLEANUP_ATTEMPTS_EXCEEDED',
+          deadLetteredAtMs: nowMs,
         });
         continue;
       }
 
       summary.claimed += 1;
-      const task = claimResult.task;
-
-      try {
-        if (task.taskType === 'CLOSE_ROOM') {
-          const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
-          const roomSnap = await roomRef.get();
-          const roomStatus = roomSnap.exists ? roomSnap.data()?.status : null;
-          if (roomSnap.exists && roomStatus !== 'CLOSING' && roomStatus !== 'CLOSED') {
-            // Never close or revoke an ACTIVE (or non-closing) room from a stale task
-            await taskRef.delete();
-            summary.skippedStale += 1;
-            continue;
-          }
-          await revokeRoomRtdbAccess(rtdb, task.roomId);
-          await finalizeRoomCloseInFirestore(task.roomId);
-          summary.succeeded += 1;
-        } else if (task.taskType === 'REVOKE_MEMBER') {
-          const targetVersion = Number(task.targetVersion || 0);
-          const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
-          const participantRef = roomRef
-            .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
-            .doc(task.uid);
-          const memberSnap = await participantRef.get();
-
-          if (
-            memberSnap.exists &&
-            Number(memberSnap.data()?.membershipVersion || 0) > targetVersion
-          ) {
-            // User already rejoined with a strictly newer version; retire stale task safely
-            await finalizeMemberLeaveInFirestore(task.roomId, task.uid, targetVersion);
-            summary.skippedStale += 1;
-            continue;
-          }
-
-          const revokeRes = await revokeMemberRtdbAccess(
-            rtdb,
-            task.roomId,
-            task.uid,
-            targetVersion,
-          );
-          await finalizeMemberLeaveInFirestore(task.roomId, task.uid, targetVersion);
-          if (revokeRes.outcome === 'STALE_SUPERSEDED') {
-            summary.skippedStale += 1;
-          } else {
-            summary.succeeded += 1;
-          }
-        }
-      } catch (taskErr) {
-        summary.failed += 1;
-        summary.errors.push({
-          taskId: taskDoc.id,
-          message: taskErr?.message || String(taskErr),
-        });
-        logger.error('processPendingCleanupTasks failed to process task', {
-          taskId: taskDoc.id,
-          taskType: task.taskType || null,
-          roomId: task.roomId || null,
-          attempts: task.attempts,
-          message: taskErr?.message || String(taskErr),
-        });
-        const failureOutcome = await recordCleanupTaskFailure(
-          taskRef,
-          taskErr,
-          {
-            action: 'processPendingCleanupTasks',
-            taskId: taskDoc.id,
-            roomId: task.roomId || null,
-          },
-          {
-            attempts: task.attempts,
-            expectedLeaseOwner: activeWorkerId,
-          },
-        );
-        if (failureOutcome.movedToDeadLetter) {
-          summary.deadLettered += 1;
-        }
-      }
+      await executeClaimedCleanupTask({
+        rtdb,
+        taskRef,
+        task: claimResult.task,
+        activeWorkerId,
+        summary,
+      });
     }
 
     return summary;
+  }
+
+  /**
+   * Bounded, idempotent migration/compatibility helper for any pre-schema `PENDING` tasks
+   * missing `eligibleAtMs` or `taskGeneration`. Strictly capped to `CLEANUP_MAX_BATCH_LIMIT`
+   * (no unbounded pagination). Invalid payloads are moved to `DEAD_LETTER` with ERROR logs.
+   */
+  async function backfillLegacyCleanupTasks({
+    limit = WATCH_PARTY_CONFIG.CLEANUP_BATCH_LIMIT,
+  } = {}) {
+    const effectiveLimit = Math.max(
+      1,
+      Math.min(
+        Math.floor(Number(limit) || WATCH_PARTY_CONFIG.CLEANUP_BATCH_LIMIT),
+        WATCH_PARTY_CONFIG.CLEANUP_MAX_BATCH_LIMIT,
+      ),
+    );
+    const snap = await db
+      .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+      .where('status', '==', 'PENDING')
+      .limit(effectiveLimit)
+      .get();
+
+    const docs = Array.isArray(snap?.docs) ? snap.docs : [];
+    const result = {
+      scanned: docs.length,
+      backfilled: 0,
+      alreadyCompliant: 0,
+      deadLettered: 0,
+    };
+
+    for (const taskDoc of docs) {
+      const taskRef = db
+        .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+        .doc(taskDoc.id);
+      const nowMs = clockMs();
+
+      const txOutcome = await db.runTransaction(async (tx) => {
+        const fresh = await tx.get(taskRef);
+        if (!fresh.exists) return { outcome: 'GONE' };
+        const data = fresh.data() || {};
+        if (data.status !== 'PENDING') return { outcome: 'SKIP' };
+
+        if (!isValidCleanupTaskPayload(data)) {
+          tx.update(taskRef, {
+            status: 'DEAD_LETTER',
+            leaseOwner: null,
+            leaseExpiresAtMs: 0,
+            nextAttemptAtMs: null,
+            eligibleAtMs: null,
+            deadLetteredAtMs: nowMs,
+            lastError: 'INVALID_CLEANUP_TASK_PAYLOAD',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return { outcome: 'DEAD_LETTER', data };
+        }
+
+        const hasEligibleAtMs =
+          typeof data.eligibleAtMs === 'number' && Number.isFinite(data.eligibleAtMs);
+        const hasTaskGeneration =
+          Number.isInteger(Number(data.taskGeneration)) && Number(data.taskGeneration) > 0;
+        if (hasEligibleAtMs && hasTaskGeneration) {
+          return { outcome: 'ALREADY_COMPLIANT' };
+        }
+
+        const nextEligibleAtMs = hasEligibleAtMs
+          ? data.eligibleAtMs
+          : computeEligibleAtMs(data.nextAttemptAtMs, data.leaseExpiresAtMs);
+        const nextGeneration = hasTaskGeneration ? Number(data.taskGeneration) : 1;
+
+        tx.update(taskRef, {
+          eligibleAtMs: nextEligibleAtMs,
+          taskGeneration: nextGeneration,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return { outcome: 'BACKFILLED' };
+      });
+
+      if (txOutcome.outcome === 'BACKFILLED') {
+        result.backfilled += 1;
+      } else if (txOutcome.outcome === 'ALREADY_COMPLIANT') {
+        result.alreadyCompliant += 1;
+      } else if (txOutcome.outcome === 'DEAD_LETTER') {
+        result.deadLettered += 1;
+        emitDeadLetterErrorLog({
+          taskId: taskDoc.id,
+          taskPath: taskRef.path,
+          taskType: txOutcome.data?.taskType || null,
+          roomId: txOutcome.data?.roomId || null,
+          uid: txOutcome.data?.uid || null,
+          targetVersion: txOutcome.data?.targetVersion ?? null,
+          taskGeneration: txOutcome.data?.taskGeneration ?? null,
+          attempts: Number(txOutcome.data?.attempts || 0),
+          reason: 'INVALID_TASK_PAYLOAD',
+          lastError: 'INVALID_CLEANUP_TASK_PAYLOAD',
+          deadLetteredAtMs: nowMs,
+        });
+      }
+    }
+
+    return result;
+  }
+
+  /**
+   * Admin-only manual reprocessing procedure for `DEAD_LETTER` cleanup tasks.
+   * NEVER exposed as a public HTTP Cloud Function — intended exclusively for authenticated
+   * Admin SDK operator runs after resolving the root cause (e.g. RTDB outage/IAM fix).
+   *
+   * Enforces mandatory live-state guards BEFORE re-arming:
+   * - Rejects non-DEAD_LETTER or malformed tasks.
+   * - Refuses to close an `ACTIVE` room (retires obsolete DEAD_LETTER task safely).
+   * - Refuses to revoke a member who already rejoined with `membershipVersion > targetVersion`.
+   * - Monotonically bumps `taskGeneration`, resets `attempts` to 0 (single manual reset, NO
+   *   automatic infinite retries), records operator audit metadata, and optionally executes
+   *   the single task immediately under normal lease + generation protection.
+   */
+  async function reprocessDeadLetterCleanupTask({
+    taskId,
+    operatorId,
+    executeImmediately = false,
+  } = {}) {
+    if (!isValidSafeId(taskId)) {
+      throw new Error('INVALID_TASK_ID');
+    }
+    if (typeof operatorId !== 'string' || !operatorId.trim() || operatorId.trim().length > 128) {
+      throw new Error('INVALID_OPERATOR_ID');
+    }
+    const cleanOperatorId = operatorId.trim();
+    const taskRef = db
+      .collection(WATCH_PARTY_CONFIG.COLLECTION_CLEANUP_TASKS)
+      .doc(taskId);
+    const nowMs = clockMs();
+
+    const prep = await db.runTransaction(async (tx) => {
+      const taskSnap = await tx.get(taskRef);
+      if (!taskSnap.exists) {
+        return { outcome: 'NOT_FOUND' };
+      }
+      const task = taskSnap.data() || {};
+      if (task.status !== 'DEAD_LETTER') {
+        return { outcome: 'NOT_DEAD_LETTER', currentStatus: task.status || null };
+      }
+      if (!isValidCleanupTaskPayload(task)) {
+        return { outcome: 'INVALID_PAYLOAD' };
+      }
+
+      const roomRef = db.collection(WATCH_PARTY_CONFIG.COLLECTION_ROOMS).doc(task.roomId);
+      const roomSnap = await tx.get(roomRef);
+
+      if (task.taskType === 'CLOSE_ROOM') {
+        if (
+          roomSnap.exists &&
+          roomSnap.data()?.status !== 'CLOSING' &&
+          roomSnap.data()?.status !== 'CLOSED'
+        ) {
+          // Active room MUST NEVER be closed by a stale DEAD_LETTER task
+          tx.delete(taskRef);
+          return { outcome: 'SKIPPED_ACTIVE_ROOM', rearmed: false };
+        }
+      } else if (task.taskType === 'REVOKE_MEMBER') {
+        const targetVersion = Number(task.targetVersion);
+        const participantRef = roomRef
+          .collection(WATCH_PARTY_CONFIG.SUBCOLLECTION_PARTICIPANTS)
+          .doc(task.uid);
+        const memberSnap = await tx.get(participantRef);
+
+        if (
+          memberSnap.exists &&
+          Number(memberSnap.data()?.membershipVersion || 0) > targetVersion
+        ) {
+          // Member already rejoined with a higher version; retire obsolete DEAD_LETTER task
+          if (roomSnap.exists) {
+            const pending = { ...(roomSnap.data()?.rtdbCleanupPending || {}) };
+            const storedVal = pending[task.uid];
+            const storedVersion =
+              typeof storedVal === 'number' ? storedVal : storedVal === true ? 0 : null;
+            if (storedVersion !== null && storedVersion <= targetVersion) {
+              delete pending[task.uid];
+              tx.update(roomRef, {
+                rtdbCleanupPending: pending,
+                updatedAt: FieldValue.serverTimestamp(),
+              });
+            }
+          }
+          tx.delete(taskRef);
+          return { outcome: 'SKIPPED_SUPERSEDED_MEMBER', rearmed: false };
+        }
+      }
+
+      const roomSeq = roomSnap.exists ? Number(roomSnap.data()?.cleanupGenerationSeq || 0) : 0;
+      const nextGeneration = Math.max(roomSeq, Number(task.taskGeneration || 0)) + 1;
+      const nextReprocessCount = Number(task.reprocessCount || 0) + 1;
+
+      if (roomSnap.exists) {
+        tx.update(roomRef, {
+          cleanupGenerationSeq: nextGeneration,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      tx.update(taskRef, {
+        status: 'PENDING',
+        taskGeneration: nextGeneration,
+        attempts: 0,
+        leaseOwner: null,
+        leaseExpiresAtMs: 0,
+        nextAttemptAtMs: 0,
+        eligibleAtMs: nowMs,
+        deadLetteredAtMs: null,
+        lastError: null,
+        reprocessedBy: cleanOperatorId,
+        reprocessedAtMs: nowMs,
+        reprocessCount: nextReprocessCount,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      return {
+        outcome: 'REARMED',
+        rearmed: true,
+        taskGeneration: nextGeneration,
+        reprocessCount: nextReprocessCount,
+        taskType: task.taskType,
+        roomId: task.roomId,
+        uid: task.uid || null,
+      };
+    });
+
+    logger.info('WATCH_PARTY_CLEANUP_DEAD_LETTER_REPROCESSED', {
+      taskId,
+      operatorId: cleanOperatorId,
+      outcome: prep.outcome,
+      rearmed: Boolean(prep.rearmed),
+      taskGeneration: prep.taskGeneration || null,
+      executeImmediately: Boolean(executeImmediately),
+    });
+
+    if (!prep.rearmed || !executeImmediately) {
+      return prep;
+    }
+
+    const rtdb = getRtdb();
+    if (!rtdb) {
+      throw new Error('RTDB_NOT_CONFIGURED');
+    }
+
+    const activeWorkerId = `admin_reprocess_${cleanOperatorId}_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
+    const summary = {
+      processed: 1,
+      claimed: 0,
+      succeeded: 0,
+      skippedStale: 0,
+      skippedLocked: 0,
+      skippedBackoff: 0,
+      skippedLeaseLost: 0,
+      deadLettered: 0,
+      failed: 0,
+      errors: [],
+    };
+    const claimResult = await claimCleanupTaskInFirestore(taskRef, activeWorkerId, clockMs());
+    if (claimResult.outcome === 'CLAIMED') {
+      summary.claimed = 1;
+      await executeClaimedCleanupTask({
+        rtdb,
+        taskRef,
+        task: claimResult.task,
+        activeWorkerId,
+        summary,
+      });
+    }
+    return {
+      ...prep,
+      executionSummary: summary,
+    };
   }
 
   return {
@@ -2483,6 +3149,8 @@ function createWatchPartyHandlers({
     sendPlaybackCommand: sendPlaybackCommandHandler,
     sendWatchPartyMessage: sendWatchPartyMessageHandler,
     processPendingCleanupTasks,
+    backfillLegacyCleanupTasks,
+    reprocessDeadLetterCleanupTask,
   };
 }
 
@@ -2519,7 +3187,8 @@ function createWatchPartyFunctions({ admin, db, rtdbUrl = WATCH_PARTY_RTDB_URL }
       if (
         summary.processed > 0 ||
         summary.failed > 0 ||
-        summary.deadLettered > 0
+        summary.deadLettered > 0 ||
+        summary.skippedLeaseLost > 0
       ) {
         logger.info('reconcileWatchPartyCleanup run completed', summary);
       }
@@ -2542,6 +3211,10 @@ module.exports = {
   sanitizeChatMessage,
   evaluateRateLimitWindow,
   computeCleanupBackoffMs,
+  computeEligibleAtMs,
+  buildCloseCleanupTaskId,
+  buildLeaveCleanupTaskId,
+  isValidCleanupTaskPayload,
   createWatchPartyHandlers,
   createWatchPartyFunctions,
 };
