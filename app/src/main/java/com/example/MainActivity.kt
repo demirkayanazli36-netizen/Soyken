@@ -76,12 +76,15 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -126,6 +129,7 @@ import com.example.ui.theme.SoykenGold
 import com.example.ui.theme.SoykenPlayTheme
 import com.example.ui.theme.ThemeMode
 import com.example.ui.viewmodel.MainViewModel
+import com.example.watchparty.WatchPartyExoPlayerBridge
 import com.example.watchparty.WatchPartyViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
@@ -154,6 +158,7 @@ class MainActivity : ComponentActivity() {
         FirebaseAppCheckConfig.initialize(this, intent)
         enableEdgeToEdge()
         handleReminderNotificationIntent(intent)
+        handleWatchPartyDeepLinkIntent(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ContextCompat.registerReceiver(
@@ -227,6 +232,14 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleReminderNotificationIntent(intent)
+        handleWatchPartyDeepLinkIntent(intent)
+    }
+
+    private fun handleWatchPartyDeepLinkIntent(intent: Intent?) {
+        val rawUri = intent?.dataString ?: return
+        if (watchPartyViewModel.handleDeepLinkUri(rawUri)) {
+            intent.data = null
+        }
     }
 
     private fun handleReminderNotificationIntent(intent: Intent?) {
@@ -477,6 +490,63 @@ fun SoykenPlayApp(
     var isPrivacyPolicyOpen by remember { mutableStateOf(false) }
     var isWatchPartyOpen by remember { mutableStateOf(false) }
     val watchPartyUiState = watchPartyViewModel?.uiState?.collectAsStateWithLifecycle()?.value
+    val watchPartyScope = rememberCoroutineScope()
+    val latestLocalChannels by rememberUpdatedState(playlistChannels.ifEmpty { channels })
+
+    val watchPartyBridge = remember(watchPartyViewModel) {
+        watchPartyViewModel?.let { wpVm ->
+            WatchPartyExoPlayerBridge(
+                watchPartyViewModel = wpVm,
+                scope = watchPartyScope,
+                localChannelsProvider = { latestLocalChannels },
+                onOpenLocalChannel = { matchedChannel, _, _ ->
+                    viewModel.playChannel(matchedChannel)
+                }
+            )
+        }
+    }
+
+    DisposableEffect(watchPartyBridge) {
+        onDispose {
+            watchPartyBridge?.dispose()
+        }
+    }
+
+    LaunchedEffect(watchPartyUiState?.pendingDeepLinkRoomCode) {
+        if (!watchPartyUiState?.pendingDeepLinkRoomCode.isNullOrBlank()) {
+            isWatchPartyOpen = true
+        }
+    }
+
+    LaunchedEffect(watchPartyViewModel, isPremium) {
+        watchPartyViewModel?.syncVerifiedPremiumStatus(isPremium)
+    }
+
+    LaunchedEffect(watchPartyBridge, watchPartyUiState?.activeRoomId) {
+        watchPartyBridge?.onActiveRoomChanged(watchPartyUiState?.activeRoomId)
+    }
+
+    LaunchedEffect(
+        watchPartyBridge,
+        watchPartyUiState?.activeRoomId,
+        watchPartyUiState?.playbackState,
+        watchPartyUiState?.resyncTriggerCount,
+        watchPartyUiState?.isRoomClosing
+    ) {
+        watchPartyBridge?.onPlaybackStateUpdated()
+    }
+
+    LaunchedEffect(
+        watchPartyBridge,
+        playingChannel?.id,
+        watchPartyUiState?.activeRoomId,
+        watchPartyUiState?.isHost
+    ) {
+        val ch = playingChannel ?: return@LaunchedEffect
+        if (watchPartyUiState?.isInRoom == true && watchPartyUiState.isHost) {
+            watchPartyBridge?.onHostChannelChanged(ch)
+        }
+    }
 
     LaunchedEffect(activeReminderAlert?.programId) {
         if (activeReminderAlert != null) {
@@ -880,6 +950,7 @@ fun SoykenPlayApp(
                     },
                     isPremium = isPremium,
                     onOpenPremium = { feature -> viewModel.openPremiumDialog(feature) },
+                    watchPartyBridge = watchPartyBridge,
                     modifier = playerPlacementModifier
                 )
             }
@@ -1107,22 +1178,37 @@ fun SoykenPlayApp(
                     viewModel.openPremiumDialog(feature)
                 },
                 onCreateRoom = { channel ->
-                    watchPartyViewModel.createRoom(channel = channel)
+                    val initialTelemetry = watchPartyBridge?.captureHostInitialTelemetry(channel)
+                    watchPartyViewModel.createRoom(
+                        channel = channel,
+                        initialPositionMs = initialTelemetry?.positionMs ?: 0L,
+                        isPlaying = initialTelemetry?.isPlaying ?: true,
+                        liveOffsetMs = if (initialTelemetry?.isLive == true) initialTelemetry.liveOffsetMs else 0L,
+                        playbackSpeed = initialTelemetry?.playbackSpeed ?: 1.0f
+                    )
                 },
                 onJoinRoom = { codeOrLink ->
                     watchPartyViewModel.joinRoom(codeOrLink)
                 },
                 onLeaveRoom = { watchPartyViewModel.leaveRoom() },
                 onCloseRoom = { watchPartyViewModel.closeRoom() },
+                onExitClosingRoomLocally = { watchPartyViewModel.exitClosingRoomLocally() },
                 onSendPlaybackAction = { action, playing ->
-                    watchPartyViewModel.sendHostPlaybackCommand(
-                        action = action,
-                        playbackPositionMs = watchPartyUiState.playbackState?.playbackPosition ?: 0L,
-                        isPlaying = playing
-                    )
+                    if (watchPartyBridge != null) {
+                        watchPartyBridge.onHostDialogPlaybackAction(action = action, shouldPlay = playing)
+                    } else {
+                        watchPartyViewModel.sendHostPlaybackCommand(
+                            action = action,
+                            playbackPositionMs = watchPartyUiState.playbackState?.playbackPosition ?: 0L,
+                            isPlaying = playing
+                        )
+                    }
                 },
                 onRequestResync = { watchPartyViewModel.requestManualResync() },
-                onSendMessage = { text -> watchPartyViewModel.sendChatMessage(text) },
+                onSendMessage = { text, onResult ->
+                    watchPartyViewModel.sendChatMessage(text, onResult)
+                },
+                onConsumePendingDeepLinkCode = { watchPartyViewModel.consumePendingDeepLinkCode() },
                 onClearError = { watchPartyViewModel.clearError() },
                 onClearNotice = { watchPartyViewModel.clearNotice() }
             )

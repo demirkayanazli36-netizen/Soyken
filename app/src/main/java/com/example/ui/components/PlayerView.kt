@@ -100,6 +100,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
@@ -138,6 +139,11 @@ import com.example.data.network.StreamAccelerator
 import com.example.data.network.StreamDiagnostics
 import com.example.data.network.StreamFailureCategory
 import com.example.data.parser.DemoPlaylists
+import com.example.watchparty.WatchPartyContentDescriptor
+import com.example.watchparty.WatchPartyExoPlayerBridge
+import com.example.watchparty.WatchPartyPlaybackAction
+import com.example.watchparty.WatchPartyPlayerTarget
+import com.example.watchparty.WatchPartyPlayerTelemetry
 import com.example.data.parser.M3uParser
 import com.example.data.parser.StreamFormatKind
 import com.example.ui.theme.LiveRed
@@ -629,6 +635,7 @@ fun VideoPlayer(
     onReportIssue: (String?) -> Unit = {},
     isPremium: Boolean = false,
     onOpenPremium: (PremiumFeature) -> Unit = {},
+    watchPartyBridge: WatchPartyExoPlayerBridge? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -641,6 +648,7 @@ fun VideoPlayer(
     val latestMiniPlayer by rememberUpdatedState(isMiniPlayer)
     val latestQualityPreset by rememberUpdatedState(qualityPreset)
     val latestOnPlayingStateChanged by rememberUpdatedState(onPlayingStateChanged)
+    val latestWatchPartyBridge by rememberUpdatedState(watchPartyBridge)
 
     val isPipSupported = remember(context) {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -1202,15 +1210,105 @@ fun VideoPlayer(
         }
     }
 
+    fun toggleUserPlayPause() {
+        val bridge = latestWatchPartyBridge
+        if (bridge != null && bridge.handleGuestControlAttempt()) {
+            return
+        }
+        val willPlay = !exoPlayer.isPlaying
+        if (willPlay) {
+            shouldAutoPlay = true
+            exoPlayer.play()
+        } else {
+            shouldAutoPlay = false
+            exoPlayer.pause()
+        }
+        bridge?.onHostPlayerAction(
+            action = if (willPlay) WatchPartyPlaybackAction.PLAY else WatchPartyPlaybackAction.PAUSE,
+            overrideIsPlaying = willPlay
+        )
+    }
+
+    DisposableEffect(exoPlayer, channel.id, channel.streamUrl, watchPartyBridge) {
+        val bridge = watchPartyBridge
+        if (bridge == null) {
+            onDispose { }
+        } else {
+            val activeContentId = WatchPartyContentDescriptor.fromChannel(channel).contentId
+            val target = object : WatchPartyPlayerTarget {
+                override fun readTelemetry(): WatchPartyPlayerTelemetry {
+                    val liveBroadcast = isCurrentStreamLiveBroadcast()
+                    val seekable = exoPlayer.isCurrentMediaItemSeekable
+                    val rawDur = exoPlayer.duration
+                    val validDur = if (rawDur > 0 && rawDur != C.TIME_UNSET) rawDur else 0L
+                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val liveOffset = if (liveBroadcast) {
+                        exoPlayer.currentLiveOffset.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
+                    } else {
+                        0L
+                    }
+                    val dvrSupported = liveBroadcast && seekable && validDur > 0L
+                    val pbState = exoPlayer.playbackState
+                    return WatchPartyPlayerTelemetry(
+                        positionMs = pos,
+                        durationMs = if (liveBroadcast) 0L else validDur,
+                        isPlaying = exoPlayer.isPlaying || exoPlayer.playWhenReady,
+                        isLive = liveBroadcast,
+                        isDvrSupported = dvrSupported,
+                        liveOffsetMs = liveOffset,
+                        playbackSpeed = exoPlayer.playbackParameters.speed,
+                        activeContentId = activeContentId,
+                        isReady = pbState == Player.STATE_READY,
+                        isTimelineReady = !exoPlayer.currentTimeline.isEmpty,
+                        isBuffering = pbState == Player.STATE_BUFFERING
+                    )
+                }
+
+                override fun isMediaReadyForSeek(): Boolean {
+                    return exoPlayer.playbackState == Player.STATE_READY &&
+                        !exoPlayer.currentTimeline.isEmpty
+                }
+
+                override fun play() {
+                    shouldAutoPlay = true
+                    exoPlayer.play()
+                }
+
+                override fun pause() {
+                    shouldAutoPlay = false
+                    exoPlayer.pause()
+                }
+
+                override fun seekTo(positionMs: Long) {
+                    val safePos = positionMs.coerceAtLeast(0L)
+                    pendingResumeSeekMs = 0L
+                    exoPlayer.seekTo(safePos)
+                    currentPositionMs = safePos
+                }
+
+                override fun seekToLiveEdge() {
+                    pendingResumeSeekMs = 0L
+                    exoPlayer.seekToDefaultPosition()
+                }
+
+                override fun setPlaybackSpeed(speed: Float) {
+                    exoPlayer.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 2.0f))
+                }
+
+                override fun getCurrentPlaybackSpeed(): Float {
+                    return exoPlayer.playbackParameters.speed
+                }
+            }
+            bridge.attachPlayerTarget(target)
+            onDispose {
+                bridge.detachPlayerTarget(target)
+            }
+        }
+    }
+
     LaunchedEffect(pipPlayPauseSignal) {
         if (pipPlayPauseSignal > 0) {
-            if (exoPlayer.isPlaying) {
-                shouldAutoPlay = false
-                exoPlayer.pause()
-            } else {
-                shouldAutoPlay = true
-                exoPlayer.play()
-            }
+            toggleUserPlayPause()
         }
     }
 
@@ -1658,6 +1756,9 @@ fun VideoPlayer(
                             latestOnSaveProgress(0L, 0L, true)
                         }
                         exoPlayer.volume = 1f
+                        if (!exoPlayer.currentTimeline.isEmpty) {
+                            latestWatchPartyBridge?.onPlayerReady()
+                        }
                     }
                     Player.STATE_ENDED -> {
                         exoPlayer.volume = 1f
@@ -1983,6 +2084,10 @@ fun VideoPlayer(
     }
 
     fun seekRelative(deltaMs: Long) {
+        val bridge = latestWatchPartyBridge
+        if (bridge != null && bridge.handleGuestControlAttempt()) {
+            return
+        }
         val current = exoPlayer.currentPosition
         val dur = exoPlayer.duration
         val target = if (dur > 0 && dur != C.TIME_UNSET) {
@@ -1997,6 +2102,10 @@ fun VideoPlayer(
             vodSnapshot.durationMs = dur
         }
         persistCurrentState()
+        bridge?.onHostPlayerAction(
+            action = WatchPartyPlaybackAction.SEEK,
+            overridePositionMs = target
+        )
         if (deltaMs < 0) {
             showRewindFeedback = true
         } else {
@@ -2189,6 +2298,9 @@ fun VideoPlayer(
             if (activelyPlaying && !liveBroadcast && tickCount % 4 == 0) {
                 persistCurrentState()
             }
+            if (tickCount % 2 == 0 && latestWatchPartyBridge?.isGuestInActiveRoom() == true) {
+                latestWatchPartyBridge?.onPeriodicGuestTelemetryTick()
+            }
             delay(500)
         }
     }
@@ -2263,13 +2375,7 @@ fun VideoPlayer(
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
                         areControlsVisible = true
-                        if (exoPlayer.isPlaying) {
-                            shouldAutoPlay = false
-                            exoPlayer.pause()
-                        } else {
-                            shouldAutoPlay = true
-                            exoPlayer.play()
-                        }
+                        toggleUserPlayPause()
                         true
                     }
                     KeyEvent.KEYCODE_DPAD_CENTER,
@@ -2322,13 +2428,7 @@ fun VideoPlayer(
                         } else if (offset.x > w * 0.62f) {
                             seekRelative(10_000L)
                         } else {
-                            if (exoPlayer.isPlaying) {
-                                shouldAutoPlay = false
-                                exoPlayer.pause()
-                            } else {
-                                shouldAutoPlay = true
-                                exoPlayer.play()
-                            }
+                            toggleUserPlayPause()
                         }
                     }
                 )
@@ -2818,13 +2918,7 @@ fun VideoPlayer(
                             .clip(CircleShape)
                             .background(SoykenGold)
                             .clickable {
-                                if (isPlaying) {
-                                    shouldAutoPlay = false
-                                    exoPlayer.pause()
-                                } else {
-                                    shouldAutoPlay = true
-                                    exoPlayer.play()
-                                }
+                                toggleUserPlayPause()
                             }
                             .testTag("mini_play_pause_button"),
                         contentAlignment = Alignment.Center
@@ -3096,13 +3190,7 @@ fun VideoPlayer(
                             .clip(CircleShape)
                             .background(SoykenGold)
                             .clickable {
-                                if (isPlaying) {
-                                    shouldAutoPlay = false
-                                    exoPlayer.pause()
-                                } else {
-                                    shouldAutoPlay = true
-                                    exoPlayer.play()
-                                }
+                                toggleUserPlayPause()
                             }
                             .testTag("play_pause_button"),
                         contentAlignment = Alignment.Center
@@ -3246,15 +3334,24 @@ fun VideoPlayer(
                                     scrubPositionMs = it.toLong()
                                 },
                                 onValueChangeFinished = {
-                                    pendingResumeSeekMs = 0L
-                                    exoPlayer.seekTo(scrubPositionMs)
-                                    currentPositionMs = scrubPositionMs
-                                    if (!isLiveStream && durationMs >= 15_000L) {
-                                        vodSnapshot.positionMs = scrubPositionMs
-                                        vodSnapshot.durationMs = durationMs
+                                    val bridge = latestWatchPartyBridge
+                                    if (bridge != null && bridge.handleGuestControlAttempt()) {
+                                        isScrubbing = false
+                                    } else {
+                                        pendingResumeSeekMs = 0L
+                                        exoPlayer.seekTo(scrubPositionMs)
+                                        currentPositionMs = scrubPositionMs
+                                        if (!isLiveStream && durationMs >= 15_000L) {
+                                            vodSnapshot.positionMs = scrubPositionMs
+                                            vodSnapshot.durationMs = durationMs
+                                        }
+                                        isScrubbing = false
+                                        persistCurrentState()
+                                        bridge?.onHostPlayerAction(
+                                            action = WatchPartyPlaybackAction.SEEK,
+                                            overridePositionMs = scrubPositionMs
+                                        )
                                     }
-                                    isScrubbing = false
-                                    persistCurrentState()
                                 },
                                 valueRange = 0f..durationMs.toFloat(),
                                 modifier = Modifier
@@ -3330,8 +3427,18 @@ fun VideoPlayer(
                                             .clip(RoundedCornerShape(6.dp))
                                             .background(SoykenGold)
                                             .clickable {
+                                                val bridge = latestWatchPartyBridge
+                                                if (bridge != null && bridge.handleGuestControlAttempt()) {
+                                                    return@clickable
+                                                }
                                                 exoPlayer.seekToDefaultPosition()
                                                 areControlsVisible = true
+                                                bridge?.onHostPlayerAction(
+                                                    action = WatchPartyPlaybackAction.RESUME,
+                                                    overridePositionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                                                    overrideIsPlaying = true,
+                                                    overrideLiveOffsetMs = 0L
+                                                )
                                             }
                                             .padding(horizontal = 8.dp, vertical = 3.dp)
                                             .testTag("jump_to_live_button"),

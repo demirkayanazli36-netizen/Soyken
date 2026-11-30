@@ -992,7 +992,8 @@ class WatchPartyUnitTest {
             content: WatchPartyContentDescriptor,
             initialPositionMs: Long,
             isPlaying: Boolean,
-            liveOffsetMs: Long
+            liveOffsetMs: Long,
+            playbackSpeed: Float
         ): Result<CreateRoomResponse> {
             backend.commandSequence = 1L
             val room = WatchPartyRoom(
@@ -1016,7 +1017,7 @@ class WatchPartyUnitTest {
                 contentType = content.contentType,
                 playbackPosition = initialPositionMs,
                 isPlaying = isPlaying,
-                playbackSpeed = 1.0f,
+                playbackSpeed = playbackSpeed,
                 serverTimestamp = backend.serverClockMs,
                 liveOffset = liveOffsetMs,
                 commandSequence = backend.commandSequence,

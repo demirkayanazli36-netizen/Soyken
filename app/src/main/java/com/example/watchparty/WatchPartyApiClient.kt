@@ -44,7 +44,8 @@ data class JoinRoomResponse(
 data class PlaybackCommandResponse(
     val roomId: String,
     val commandSequence: Long,
-    val serverTimestamp: Long
+    val serverTimestamp: Long,
+    val httpAttempts: Int = 1
 )
 
 data class SendMessageResponse(
@@ -52,13 +53,25 @@ data class SendMessageResponse(
     val serverTimestamp: Long
 )
 
+internal data class WatchPartyHttpResponse(
+    val code: Int,
+    val body: String,
+    val retryAfterHeader: String? = null
+) {
+    val isSuccessful: Boolean
+        get() = code in 200..299
+}
+
 /**
  * Authenticated HTTPS client for Watch Party Cloud Functions.
  *
  * Security invariants:
  * - Every request requires a valid non-anonymous Firebase Auth ID token (`Authorization: Bearer`).
- * - Every request attaches a Firebase App Check token (`X-Firebase-AppCheck`) with 1x forced refresh
- *   on HTTP 401 `INVALID_APP_CHECK_TOKEN`.
+ * - Every request attaches a Firebase App Check token (`X-Firebase-AppCheck`).
+ * - Allows AT MOST 1 automatic retry per logical request, strictly when the server explicitly
+ *   rejects authentication (`401 INVALID_APP_CHECK_TOKEN`, `MISSING_APP_CHECK_TOKEN`, or
+ *   `INVALID_AUTH_TOKEN`), forcing a refresh of the rejected credential.
+ * - NEVER automatically retries on network errors, timeouts, or HTTP 5xx (no duplicate side effects).
  * - Never sends or accepts `streamUrl`, M3U credentials, or playlist tokens.
  * - Never touches existing `verifyPlaySubscription` or `playRtdnWebhook` billing endpoints.
  */
@@ -73,7 +86,8 @@ class WatchPartyApiClient(
             .connectTimeout(12L, TimeUnit.SECONDS)
             .readTimeout(20L, TimeUnit.SECONDS)
             .writeTimeout(12L, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
+            // Never silently retry POST mutations on ambiguous connection drops.
+            .retryOnConnectionFailure(false)
             .build()
     }
 
@@ -91,7 +105,8 @@ class WatchPartyApiClient(
         initialPositionMs: Long,
         isPlaying: Boolean,
         liveOffsetMs: Long,
-        displayName: String?
+        displayName: String?,
+        playbackSpeed: Float = 1.0f
     ): Result<CreateRoomResponse> {
         val payload = JSONObject().apply {
             put("contentId", content.contentId)
@@ -102,6 +117,7 @@ class WatchPartyApiClient(
             put("categoryHint", content.categoryHint)
             put("playbackPosition", initialPositionMs.coerceAtLeast(0L))
             put("isPlaying", isPlaying)
+            put("playbackSpeed", WatchPartySyncEngine.clampPlaybackSpeed(playbackSpeed).toDouble())
             put("liveOffset", liveOffsetMs.coerceAtLeast(0L))
             if (!displayName.isNullOrBlank()) {
                 put("displayName", displayName.trim().take(WatchPartyConfig.MAX_DISPLAY_NAME_LENGTH))
@@ -176,7 +192,8 @@ class WatchPartyApiClient(
         isPlaying: Boolean,
         playbackSpeed: Float,
         liveOffsetMs: Long,
-        content: WatchPartyContentDescriptor? = null
+        content: WatchPartyContentDescriptor? = null,
+        onHttpAttempt: (() -> Unit)? = null
     ): Result<PlaybackCommandResponse> {
         val payload = JSONObject().apply {
             put("roomId", roomId.trim())
@@ -194,11 +211,20 @@ class WatchPartyApiClient(
                 put("categoryHint", content.categoryHint)
             }
         }
-        return postJson(WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND, payload) { json ->
+        var attempts = 0
+        return postJson(
+            endpoint = WatchPartyConfig.ENDPOINT_PLAYBACK_COMMAND,
+            bodyJson = payload,
+            onHttpAttempt = {
+                attempts += 1
+                onHttpAttempt?.invoke()
+            }
+        ) { json ->
             PlaybackCommandResponse(
                 roomId = json.optString("roomId", roomId),
                 commandSequence = json.optLong("commandSequence", 0L),
-                serverTimestamp = json.optLong("serverTimestamp", System.currentTimeMillis())
+                serverTimestamp = json.optLong("serverTimestamp", System.currentTimeMillis()),
+                httpAttempts = attempts.coerceAtLeast(1)
             )
         }
     }
@@ -222,6 +248,7 @@ class WatchPartyApiClient(
     private suspend fun <T> postJson(
         endpoint: String,
         bodyJson: JSONObject,
+        onHttpAttempt: (() -> Unit)? = null,
         parser: (JSONObject) -> T
     ): Result<T> = withContext(Dispatchers.IO) {
         val user = resolveFirebaseAuth()?.currentUser
@@ -229,29 +256,28 @@ class WatchPartyApiClient(
             return@withContext Result.failure(WatchPartyError.NotSignedIn)
         }
 
-        val idToken = try {
-            user.getIdToken(false).await()?.token
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to obtain Firebase ID token for $endpoint: ${e.message}")
-            null
-        } ?: return@withContext Result.failure(WatchPartyError.NotSignedIn)
-
         val cleanBase = baseUrl.trimEnd('/')
         val fullUrl = "$cleanBase/$endpoint"
         val bodyStringPayload = bodyJson.toString()
 
         FirebaseAppCheckConfig.initialize(appContext)
-        var forceRefreshAppCheck = false
 
-        for (attempt in 1..2) {
-            try {
-                val appCheckToken = FirebaseAppCheckConfig.getAppCheckToken(
-                    forceRefresh = forceRefreshAppCheck
-                )
-                forceRefreshAppCheck = false
-
+        executeAuthenticatedPost(
+            endpoint = endpoint,
+            getAuthToken = { forceRefresh ->
+                try {
+                    user.getIdToken(forceRefresh).await()?.token
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to obtain Firebase ID token for $endpoint (forceRefresh=$forceRefresh)")
+                    null
+                }
+            },
+            getAppCheckToken = { forceRefresh ->
+                FirebaseAppCheckConfig.getAppCheckToken(forceRefresh = forceRefresh)
+            },
+            executeHttp = { idToken, appCheckToken ->
                 val requestBuilder = Request.Builder()
                     .url(fullUrl)
                     .header("Authorization", "Bearer $idToken")
@@ -263,67 +289,145 @@ class WatchPartyApiClient(
                 }
 
                 httpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    val responseBody = response.body?.string().orEmpty()
-                    if (response.isSuccessful) {
-                        val json = if (responseBody.isBlank()) JSONObject() else JSONObject(responseBody)
-                        return@withContext Result.success(parser(json))
-                    }
-
-                    val errorCode = extractJsonStringField(responseBody, "error")
-                    if (response.code == 401 &&
-                        errorCode == "INVALID_APP_CHECK_TOKEN" &&
-                        attempt == 1
-                    ) {
-                        Log.w(TAG, "App Check token rejected on $endpoint; refreshing once.")
-                        forceRefreshAppCheck = true
-                        return@use
-                    }
-
-                    return@withContext Result.failure(
-                        parseServerError(response.code, responseBody)
+                    WatchPartyHttpResponse(
+                        code = response.code,
+                        body = response.body?.string().orEmpty(),
+                        retryAfterHeader = response.header("Retry-After")
                     )
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: SocketTimeoutException) {
-                Log.w(TAG, "WatchParty API timeout on $endpoint: ${e.message}")
-                return@withContext Result.failure(WatchPartyError.NetworkUnavailable)
-            } catch (e: UnknownHostException) {
-                Log.w(TAG, "WatchParty API DNS failure on $endpoint: ${e.message}")
-                return@withContext Result.failure(WatchPartyError.NetworkUnavailable)
-            } catch (e: ConnectException) {
-                Log.w(TAG, "WatchParty API connect failure on $endpoint: ${e.message}")
-                return@withContext Result.failure(WatchPartyError.NetworkUnavailable)
-            } catch (e: SSLException) {
-                Log.w(TAG, "WatchParty API SSL failure on $endpoint: ${e.message}")
-                return@withContext Result.failure(
-                    WatchPartyError.ServerError(
-                        httpCode = 0,
-                        serverCode = "SSL_ERROR",
-                        detail = "Güvenli bağlantı kurulamadı. Cihaz tarih/saat ayarlarını kontrol edin."
-                    )
-                )
-            } catch (e: IOException) {
-                Log.w(TAG, "WatchParty API IO error on $endpoint: ${e.message}")
-                return@withContext Result.failure(WatchPartyError.NetworkUnavailable)
-            } catch (e: Exception) {
-                Log.e(TAG, "WatchParty API unexpected error on $endpoint", e)
-                return@withContext Result.failure(
-                    WatchPartyError.Unknown(e.localizedMessage ?: "Sunucu yanıtı işlenemedi.")
-                )
-            }
-        }
-
-        Result.failure(WatchPartyError.NetworkUnavailable)
+            },
+            parseSuccess = { responseBody ->
+                val json = if (responseBody.isBlank()) JSONObject() else JSONObject(responseBody)
+                parser(json)
+            },
+            onHttpAttempt = onHttpAttempt,
+            logWarn = { msg -> Log.w(TAG, msg) },
+            logError = { msg, err -> Log.e(TAG, msg, err) }
+        )
     }
 
     companion object {
         private const val TAG = "WatchPartyApiClient"
+        private const val MAX_AUTOMATIC_AUTH_RETRIES = 1
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         /**
-         * Pure-Kotlin JSON string/long field parser so [parseServerError] works cleanly in both
-         * Android runtime and pure JVM unit tests without depending on Android stubbed JSONObject.
+         * Pure, unit-testable HTTP & credential-refresh executor for Watch Party POST endpoints.
+         *
+         * Rules enforced strictly:
+         * - At most [MAX_AUTOMATIC_AUTH_RETRIES] (1) automatic retry per logical request.
+         * - Automatic retry is permitted ONLY when the server explicitly responds HTTP 401 with:
+         *   - `INVALID_APP_CHECK_TOKEN` or `MISSING_APP_CHECK_TOKEN` -> forces App Check refresh
+         *   - `INVALID_AUTH_TOKEN` -> forces Firebase ID token refresh (`getIdToken(true)`)
+         * - Network errors, timeouts, SSL failures, HTTP 5xx, and non-auth errors NEVER retry.
+         */
+        internal suspend fun <T> executeAuthenticatedPost(
+            endpoint: String,
+            getAuthToken: suspend (forceRefresh: Boolean) -> String?,
+            getAppCheckToken: suspend (forceRefresh: Boolean) -> String?,
+            executeHttp: suspend (idToken: String, appCheckToken: String?) -> WatchPartyHttpResponse,
+            parseSuccess: (String) -> T,
+            onHttpAttempt: (() -> Unit)? = null,
+            logWarn: (String) -> Unit = {},
+            logError: (String, Throwable?) -> Unit = { _, _ -> }
+        ): Result<T> {
+            var forceRefreshAuth = false
+            var forceRefreshAppCheck = false
+            var cachedIdToken: String? = null
+            var cachedAppCheckToken: String? = null
+
+            for (attempt in 0..MAX_AUTOMATIC_AUTH_RETRIES) {
+                val idToken = if (cachedIdToken == null || forceRefreshAuth) {
+                    val fresh = getAuthToken(forceRefreshAuth)
+                    forceRefreshAuth = false
+                    cachedIdToken = fresh
+                    fresh
+                } else {
+                    cachedIdToken
+                }
+
+                if (idToken.isNullOrBlank()) {
+                    return Result.failure(WatchPartyError.NotSignedIn)
+                }
+
+                val appCheckToken = if (attempt == 0 || forceRefreshAppCheck) {
+                    val fresh = getAppCheckToken(forceRefreshAppCheck)
+                    forceRefreshAppCheck = false
+                    cachedAppCheckToken = fresh
+                    fresh
+                } else {
+                    cachedAppCheckToken
+                }
+
+                try {
+                    onHttpAttempt?.invoke()
+                    val response = executeHttp(idToken, appCheckToken)
+                    if (response.isSuccessful) {
+                        return Result.success(parseSuccess(response.body))
+                    }
+
+                    val errorCode = extractJsonStringField(response.body, "error")
+                    val canRetry = attempt < MAX_AUTOMATIC_AUTH_RETRIES && response.code == 401
+                    if (canRetry) {
+                        when (errorCode) {
+                            "INVALID_APP_CHECK_TOKEN",
+                            "MISSING_APP_CHECK_TOKEN" -> {
+                                logWarn("App Check rejected ($errorCode) on $endpoint; refreshing once.")
+                                forceRefreshAppCheck = true
+                                continue
+                            }
+                            "INVALID_AUTH_TOKEN" -> {
+                                logWarn("Auth token rejected ($errorCode) on $endpoint; refreshing once.")
+                                forceRefreshAuth = true
+                                continue
+                            }
+                        }
+                    }
+
+                    return Result.failure(
+                        parseServerError(
+                            httpCode = response.code,
+                            responseBody = response.body,
+                            retryAfterHeader = response.retryAfterHeader
+                        )
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: SocketTimeoutException) {
+                    logWarn("WatchParty API timeout on $endpoint")
+                    return Result.failure(WatchPartyError.NetworkUnavailable)
+                } catch (e: UnknownHostException) {
+                    logWarn("WatchParty API DNS failure on $endpoint")
+                    return Result.failure(WatchPartyError.NetworkUnavailable)
+                } catch (e: ConnectException) {
+                    logWarn("WatchParty API connect failure on $endpoint")
+                    return Result.failure(WatchPartyError.NetworkUnavailable)
+                } catch (e: SSLException) {
+                    logWarn("WatchParty API SSL failure on $endpoint")
+                    return Result.failure(
+                        WatchPartyError.ServerError(
+                            httpCode = 0,
+                            serverCode = "SSL_ERROR",
+                            detail = "Güvenli bağlantı kurulamadı. Cihaz tarih/saat ayarlarını kontrol edin."
+                        )
+                    )
+                } catch (e: IOException) {
+                    logWarn("WatchParty API IO error on $endpoint")
+                    return Result.failure(WatchPartyError.NetworkUnavailable)
+                } catch (e: Exception) {
+                    logError("WatchParty API unexpected error on $endpoint", e)
+                    return Result.failure(
+                        WatchPartyError.Unknown("Sunucu yanıtı işlenemedi.")
+                    )
+                }
+            }
+
+            return Result.failure(WatchPartyError.NetworkUnavailable)
+        }
+
+        /**
+         * Pure-Kotlin JSON string/long/boolean field parsers so [parseServerError] works cleanly in
+         * both Android runtime and pure JVM unit tests without depending on Android stubbed JSONObject.
          */
         internal fun extractJsonStringField(body: String, key: String): String {
             if (body.isBlank()) return ""
@@ -338,12 +442,66 @@ class WatchPartyApiClient(
             return regex.find(body)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: defaultValue
         }
 
-        fun parseServerError(httpCode: Int, responseBody: String): WatchPartyError {
+        internal fun extractJsonBooleanField(
+            body: String,
+            key: String,
+            defaultValue: Boolean = false
+        ): Boolean {
+            if (body.isBlank()) return defaultValue
+            val regex = Regex(""""$key"\s*:\s*(true|false)""")
+            return when (regex.find(body)?.groupValues?.getOrNull(1)) {
+                "true" -> true
+                "false" -> false
+                else -> defaultValue
+            }
+        }
+
+        internal fun parseRetryAfterHeaderMs(
+            rawHeader: String?,
+            nowWallMs: Long = System.currentTimeMillis()
+        ): Long? {
+            val trimmed = rawHeader?.trim().orEmpty()
+            if (trimmed.isEmpty()) return null
+            trimmed.toLongOrNull()?.let { seconds ->
+                return (seconds * 1_000L).coerceIn(1_000L, 60_000L)
+            }
+            return runCatching {
+                val fmt = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss z", java.util.Locale.US)
+                val targetMs = fmt.parse(trimmed)?.time ?: return null
+                (targetMs - nowWallMs).coerceIn(1_000L, 60_000L)
+            }.getOrNull()
+        }
+
+        fun parseServerError(
+            httpCode: Int,
+            responseBody: String,
+            retryAfterHeader: String? = null
+        ): WatchPartyError {
             val serverCode = extractJsonStringField(responseBody, "error")
             val serverMessage = extractJsonStringField(responseBody, "message")
-            val retryAfterMs = extractJsonLongField(responseBody, "retryAfterMs", 5_000L)
+            val jsonRetryAfterMs = extractJsonLongField(responseBody, "retryAfterMs", -1L)
+            val headerRetryAfterMs = parseRetryAfterHeaderMs(retryAfterHeader)
+            val retryAfterMs = when {
+                jsonRetryAfterMs > 0L && headerRetryAfterMs != null -> maxOf(jsonRetryAfterMs, headerRetryAfterMs)
+                jsonRetryAfterMs > 0L -> jsonRetryAfterMs
+                headerRetryAfterMs != null -> headerRetryAfterMs
+                else -> 5_000L
+            }.coerceIn(1_000L, 60_000L)
+            val cleanupPending = extractJsonBooleanField(responseBody, "cleanupPending", false)
 
             return when (serverCode) {
+                "INVALID_APP_CHECK_TOKEN" -> WatchPartyError.AppCheckFailed(
+                    serverCode = serverCode,
+                    detail = serverMessage.ifBlank {
+                        "Uygulama güvenlik doğrulaması (App Check) başarısız oldu. Lütfen tekrar deneyin."
+                    }
+                )
+                "MISSING_APP_CHECK_TOKEN" -> WatchPartyError.AppCheckFailed(
+                    serverCode = serverCode,
+                    detail = serverMessage.ifBlank {
+                        "Uygulama güvenlik doğrulaması eksik. Lütfen uygulamayı güncelleyip tekrar deneyin."
+                    }
+                )
                 "UNAUTHENTICATED", "INVALID_AUTH_TOKEN" -> WatchPartyError.NotSignedIn
                 "INVALID_ROOM_CODE" -> WatchPartyError.InvalidRoomCode
                 "ROOM_NOT_FOUND" -> WatchPartyError.RoomNotFound
@@ -380,7 +538,8 @@ class WatchPartyApiClient(
                         serverCode = serverCode,
                         detail = serverMessage.ifBlank {
                             "Birlikte İzle sunucusu isteği işleyemedi ($httpCode)."
-                        }
+                        },
+                        cleanupPending = cleanupPending
                     )
                 }
             }

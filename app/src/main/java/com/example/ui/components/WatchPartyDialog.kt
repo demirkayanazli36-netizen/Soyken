@@ -48,6 +48,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -99,9 +100,11 @@ fun WatchPartyDialog(
     onJoinRoom: (String) -> Unit,
     onLeaveRoom: () -> Unit,
     onCloseRoom: () -> Unit,
+    onExitClosingRoomLocally: () -> Unit = {},
     onSendPlaybackAction: (WatchPartyPlaybackAction, Boolean) -> Unit,
     onRequestResync: () -> Unit,
-    onSendMessage: (String) -> Unit,
+    onSendMessage: (String, (Boolean) -> Unit) -> Unit,
+    onConsumePendingDeepLinkCode: () -> Unit = {},
     onClearError: () -> Unit,
     onClearNotice: () -> Unit
 ) {
@@ -111,6 +114,14 @@ fun WatchPartyDialog(
     var roomCodeInput by remember { mutableStateOf("") }
     var chatInput by remember { mutableStateOf("") }
     var copiedFeedback by remember { mutableStateOf(false) }
+
+    LaunchedEffect(state.pendingDeepLinkRoomCode, state.isInRoom) {
+        val pendingCode = state.pendingDeepLinkRoomCode
+        if (!pendingCode.isNullOrBlank() && !state.isInRoom) {
+            roomCodeInput = pendingCode
+            onConsumePendingDeepLinkCode()
+        }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -268,6 +279,29 @@ fun WatchPartyDialog(
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
                                         text = "Soyken Premium'a Geç",
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            } else if (err is WatchPartyError.SyncUncertain && state.isInRoom && !state.isRoomClosing) {
+                                OutlinedButton(
+                                    onClick = onRequestResync,
+                                    border = BorderStroke(1.dp, SoykenGold.copy(alpha = 0.75f)),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("watch_party_uncertain_resync_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = SoykenGold,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Yeniden Senkronize Et",
+                                        color = SoykenGold,
                                         fontWeight = FontWeight.Bold
                                     )
                                 }
@@ -620,9 +654,75 @@ fun WatchPartyDialog(
 
                             HorizontalDivider(color = Color(0xFF2B2E3D))
 
+                            if (state.isRoomClosing) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFF3A161B),
+                                    border = BorderStroke(1.dp, Color(0xFF8C2D39)),
+                                    modifier = Modifier.testTag("watch_party_room_closing_banner")
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            text = "Oda kapatma işlemi sunucuda devam ediyor. Oynatma komutları devre dışı bırakıldı.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFFF5F5F7)
+                                        )
+                                        OutlinedButton(
+                                            onClick = onExitClosingRoomLocally,
+                                            border = BorderStroke(1.dp, Color(0xFFFF7B7B)),
+                                            shape = RoundedCornerShape(8.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            modifier = Modifier.testTag("watch_party_exit_closing_locally_button")
+                                        ) {
+                                            Text(
+                                                text = "Odadan Yerel Olarak Çık",
+                                                color = Color(0xFFFF7B7B),
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!state.isHost && !state.hostOnline && !state.isRoomClosing) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFF2D2414),
+                                    border = BorderStroke(1.dp, SoykenGold.copy(alpha = 0.65f)),
+                                    modifier = Modifier.testTag("watch_party_host_offline_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.WarningAmber,
+                                            contentDescription = null,
+                                            tint = SoykenGold,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Oda sahibinin bağlantısı geçici olarak kesildi. Yeniden bağlanması bekleniyor.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFFF5F5F7)
+                                        )
+                                    }
+                                }
+                            }
+
                             if (state.isHost) {
-                                val canHostControl = isPremium && !state.hostPremiumExpired
-                                if (!canHostControl) {
+                                val canHostControl = isPremium && !state.hostPremiumExpired && !state.isRoomClosing
+                                if (!isPremium || state.hostPremiumExpired) {
                                     Surface(
                                         shape = RoundedCornerShape(10.dp),
                                         color = SoykenGold.copy(alpha = 0.14f),
@@ -635,7 +735,7 @@ fun WatchPartyDialog(
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
                                             Text(
-                                                text = "Premium aboneliğiniz aktif değil. Oynatma komutları devre dışı bırakıldı; odayı kapatabilir veya ayrılabilirsiniz.",
+                                                text = "Premium aboneliğiniz aktif değil. Oynatma komutları devre dışı bırakıldı; yalnızca odayı kapatabilirsiniz.",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = Color(0xFFF5F5F7)
                                             )
@@ -719,7 +819,7 @@ fun WatchPartyDialog(
                                     )
                                     Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = "Odayı Kapat",
+                                        text = if (state.isRoomClosing) "Odayı Kapatmayı Tekrar Dene" else "Odayı Kapat",
                                         color = Color(0xFFFF7B7B),
                                         fontWeight = FontWeight.Bold
                                     )
@@ -855,26 +955,38 @@ fun WatchPartyDialog(
                                         .weight(1f)
                                         .testTag("watch_party_chat_input")
                                 )
+                                val canSendChat = chatInput.isNotBlank() && !state.isSendingMessage && !state.isRoomClosing
                                 IconButton(
                                     onClick = {
                                         val trimmed = chatInput.trim()
-                                        if (trimmed.isNotEmpty()) {
-                                            onSendMessage(trimmed)
-                                            chatInput = ""
+                                        if (trimmed.isNotEmpty() && !state.isSendingMessage) {
+                                            onSendMessage(trimmed) { success ->
+                                                if (success) {
+                                                    chatInput = ""
+                                                }
+                                            }
                                         }
                                     },
-                                    enabled = chatInput.isNotBlank(),
+                                    enabled = canSendChat,
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clip(RoundedCornerShape(12.dp))
-                                        .background(SoykenGold.copy(alpha = if (chatInput.isNotBlank()) 0.9f else 0.25f))
+                                        .background(SoykenGold.copy(alpha = if (canSendChat) 0.9f else 0.25f))
                                         .testTag("watch_party_send_message_button")
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "Mesaj gönder",
-                                        tint = Color(0xFF14120B)
-                                    )
+                                    if (state.isSendingMessage) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = Color(0xFF14120B)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Send,
+                                            contentDescription = "Mesaj gönder",
+                                            tint = Color(0xFF14120B)
+                                        )
+                                    }
                                 }
                             }
                         }

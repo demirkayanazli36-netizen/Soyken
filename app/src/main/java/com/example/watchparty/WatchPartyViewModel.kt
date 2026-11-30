@@ -34,7 +34,12 @@ data class WatchPartyUiState(
     val lastAppliedCommandSequence: Long = 0L,
     val pendingSyncDecision: WatchPartySyncDecision? = null,
     val hostOnline: Boolean = true,
-    val hostPremiumExpired: Boolean = false
+    val hostPremiumExpired: Boolean = false,
+    val isRoomClosing: Boolean = false,
+    val syncUncertain: Boolean = false,
+    val isSendingMessage: Boolean = false,
+    val resyncTriggerCount: Long = 0L,
+    val pendingDeepLinkRoomCode: String? = null
 ) {
     val isInRoom: Boolean
         get() = !activeRoomId.isNullOrBlank()
@@ -73,7 +78,9 @@ class WatchPartySessionController(
     private val scope: CoroutineScope,
     private val permissionRevokedGraceMs: Long = 600L,
     private val logWarn: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
-    private val logError: (String, Throwable?) -> Unit = { msg, err -> runCatching { Log.e(TAG, msg, err) } }
+    private val logError: (String, Throwable?) -> Unit = { msg, err -> runCatching { Log.e(TAG, msg, err) } },
+    monotonicClockMs: (() -> Long)? = null,
+    commandRateLimiter: WatchPartyHostCommandRateLimiter = WatchPartyHostCommandRateLimiter()
 ) {
     private val _uiState = MutableStateFlow(
         WatchPartyUiState(
@@ -87,17 +94,86 @@ class WatchPartySessionController(
     private val firestoreRoomJobs = mutableListOf<Job>()
     private var permissionRevokedFallbackJob: Job? = null
     private var forceResyncPending: Boolean = false
+    private var lastCommandSeqBeforeExecute: Long = 0L
+    private var uncertainCommand: WatchPartyPendingHostCommand? = null
+    private var uncertainSeqBefore: Long = 0L
 
     @Volatile
     private var isExitingRoom: Boolean = false
+
+    @Volatile
+    private var firestoreRevokedDuringExit: Boolean = false
+
+    private val hostCommandQueue = WatchPartyHostCommandQueue(
+        scope = scope,
+        rateLimiter = commandRateLimiter,
+        canExecuteForRoom = { roomId ->
+            val s = _uiState.value
+            !isExitingRoom &&
+                s.activeRoomId == roomId &&
+                s.isHost &&
+                !s.isRoomClosing &&
+                !s.hostPremiumExpired
+        },
+        executeCommand = { cmd, onHttpAttempt ->
+            gateway.sendPlaybackCommandTracked(
+                roomId = cmd.roomId,
+                action = cmd.action,
+                playbackPositionMs = cmd.playbackPositionMs,
+                isPlaying = cmd.isPlaying,
+                playbackSpeed = cmd.playbackSpeed,
+                liveOffsetMs = cmd.liveOffsetMs,
+                content = cmd.content,
+                onHttpAttempt = onHttpAttempt
+            )
+        },
+        onCommandBeforeExecute = { cmd ->
+            val s = _uiState.value
+            lastCommandSeqBeforeExecute = maxOf(
+                s.lastAppliedCommandSequence,
+                if (s.playbackState?.roomId == cmd.roomId || s.playbackState?.roomId.isNullOrBlank()) {
+                    s.playbackState?.commandSequence ?: 0L
+                } else {
+                    0L
+                }
+            )
+        },
+        onCommandSucceeded = { cmd, response ->
+            if (_uiState.value.activeRoomId != cmd.roomId) return@WatchPartyHostCommandQueue
+            uncertainCommand = null
+            uncertainSeqBefore = 0L
+            _uiState.update { current ->
+                if (current.activeRoomId != cmd.roomId) return@update current
+                current.copy(
+                    lastAppliedCommandSequence = maxOf(
+                        current.lastAppliedCommandSequence,
+                        response.commandSequence
+                    ),
+                    hostPremiumExpired = false,
+                    syncUncertain = false,
+                    error = null
+                )
+            }
+        },
+        onCommandFailed = { cmd, err, willRetryAfterCooldown ->
+            handleHostCommandFailure(cmd, err, willRetryAfterCooldown)
+        },
+        explicitMonotonicClockMs = monotonicClockMs
+    )
 
     init {
         scope.launch {
             gateway.observeSignedInUser().collect { authUser ->
                 val previousUid = _uiState.value.currentUser?.uid
                 _uiState.update { it.copy(currentUser = authUser) }
-                if (authUser == null && previousUid != null && _uiState.value.isInRoom) {
-                    clearActiveRoomState(notice = "Oturum kapatıldığı için Birlikte İzle odasından çıkıldı.")
+                if (previousUid != null && authUser?.uid != previousUid && _uiState.value.isInRoom) {
+                    clearActiveRoomState(
+                        notice = if (authUser == null) {
+                            "Oturum kapatıldığı için Birlikte İzle odasından çıkıldı."
+                        } else {
+                            "Hesap değiştiği için Birlikte İzle odasından çıkıldı."
+                        }
+                    )
                 }
             }
         }
@@ -107,11 +183,24 @@ class WatchPartySessionController(
 
     fun activeFirestoreListenerCount(): Int = firestoreRoomJobs.count { it.isActive }
 
+    fun inFlightHostCommandCount(): Int = hostCommandQueue.inFlightCount()
+
+    fun hasPendingHostCommand(): Boolean = hostCommandQueue.hasPending()
+
+    fun pendingHostCommandSnapshot(): WatchPartyPendingHostCommand? = hostCommandQueue.pendingSnapshot()
+
+    fun isHostCommandWorkerActive(): Boolean = hostCommandQueue.isWorkerActive()
+
+    fun maxObservedConcurrentHostCommands(): Int = hostCommandQueue.maxObservedConcurrentInFlight()
+
+    fun recentHostHttpAttemptCount(): Int = hostCommandQueue.recentHttpAttemptCount()
+
     fun createRoom(
         content: WatchPartyContentDescriptor,
         initialPositionMs: Long = 0L,
         isPlaying: Boolean = true,
-        liveOffsetMs: Long = 0L
+        liveOffsetMs: Long = 0L,
+        playbackSpeed: Float = 1.0f
     ) {
         if (_uiState.value.isBusy) return
         scope.launch {
@@ -121,7 +210,8 @@ class WatchPartySessionController(
                     content = content,
                     initialPositionMs = initialPositionMs,
                     isPlaying = isPlaying,
-                    liveOffsetMs = liveOffsetMs
+                    liveOffsetMs = liveOffsetMs,
+                    playbackSpeed = playbackSpeed
                 )
                 result.onSuccess { response ->
                     val uid = gateway.currentSignedInUser()?.uid
@@ -129,7 +219,11 @@ class WatchPartySessionController(
                         _uiState.update { it.copy(isBusy = false, error = WatchPartyError.NotSignedIn) }
                         return@onSuccess
                     }
+                    hostCommandQueue.clear()
+                    uncertainCommand = null
+                    uncertainSeqBefore = 0L
                     isExitingRoom = false
+                    firestoreRevokedDuringExit = false
                     val initialRoom = WatchPartyRoom(
                         id = response.roomId,
                         roomCode = response.roomCode,
@@ -148,6 +242,9 @@ class WatchPartySessionController(
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isRoomClosing = false,
+                            hostPremiumExpired = false,
+                            syncUncertain = false,
                             activeRoomId = response.roomId,
                             room = initialRoom,
                             lastAppliedCommandSequence = response.commandSequence,
@@ -178,7 +275,11 @@ class WatchPartySessionController(
                         _uiState.update { it.copy(isBusy = false, error = WatchPartyError.NotSignedIn) }
                         return@onSuccess
                     }
+                    hostCommandQueue.clear()
+                    uncertainCommand = null
+                    uncertainSeqBefore = 0L
                     isExitingRoom = false
+                    firestoreRevokedDuringExit = false
                     forceResyncPending = true
                     val joinedRoom = WatchPartyRoom(
                         id = response.roomId,
@@ -197,9 +298,12 @@ class WatchPartySessionController(
                     _uiState.update {
                         it.copy(
                             isBusy = false,
+                            isRoomClosing = false,
+                            syncUncertain = false,
                             activeRoomId = response.roomId,
                             room = joinedRoom,
                             lastAppliedCommandSequence = 0L,
+                            pendingDeepLinkRoomCode = null,
                             notice = "Odaya katıldınız: ${response.roomCode}"
                         )
                     }
@@ -219,6 +323,7 @@ class WatchPartySessionController(
         val roomId = _uiState.value.activeRoomId ?: return
         if (isExitingRoom) return
         isExitingRoom = true
+        hostCommandQueue.clear()
         // Cancel all RTDB observers BEFORE backend removes RTDB members/{uid}
         // so active listeners never race into PERMISSION_DENIED.
         // Note: gateway.leaveRoom still executes detachSelfPresence while members/{uid} is true.
@@ -247,6 +352,8 @@ class WatchPartySessionController(
         }
         if (isExitingRoom) return
         isExitingRoom = true
+        hostCommandQueue.clear()
+        firestoreRevokedDuringExit = false
         val uid = state.currentUser?.uid
         // Cancel all RTDB observers BEFORE backend wipes watch_party_rtdb/rooms/{roomId}.
         cancelRtdbRoomJobs()
@@ -258,10 +365,42 @@ class WatchPartySessionController(
                     clearActiveRoomState(notice = "Birlikte İzle odası kapatıldı.")
                 }.onFailure { err ->
                     isExitingRoom = false
-                    if (!uid.isNullOrBlank() && _uiState.value.activeRoomId == roomId) {
-                        startRtdbObservers(uid = uid, roomId = roomId)
+                    val mapped = mapThrowableToError(err)
+                    when {
+                        mapped is WatchPartyError.RoomClosed || mapped is WatchPartyError.RoomNotFound -> {
+                            clearActiveRoomState(notice = "Birlikte İzle odası kapatıldı.")
+                        }
+                        (mapped is WatchPartyError.ServerError && mapped.cleanupPending) ||
+                            firestoreRevokedDuringExit ||
+                            _uiState.value.room?.parsedStatus == WatchPartyRoomStatus.CLOSING -> {
+                            // Server transitioned room to CLOSING (Phase 1 succeeded, Phase 2 cleanup pending).
+                            // Never treat as full success: keep closing state visible, lock playback controls,
+                            // and do not restart RTDB observers that would race into PERMISSION_DENIED.
+                            cancelRtdbRoomJobs()
+                            _uiState.update { current ->
+                                current.copy(
+                                    isBusy = false,
+                                    isRoomClosing = true,
+                                    error = mapped,
+                                    notice = "Oda sunucuda kapatılıyor. Oynatma komutları devre dışı bırakıldı; tekrar deneyebilir veya odadan çıkabilirsiniz."
+                                )
+                            }
+                        }
+                        else -> {
+                            // Room is still ACTIVE on server: restore BOTH Firestore and RTDB observers.
+                            if (!uid.isNullOrBlank() && _uiState.value.activeRoomId == roomId) {
+                                startFirestoreObservers(uid = uid, roomId = roomId)
+                                startRtdbObservers(uid = uid, roomId = roomId)
+                            }
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    isRoomClosing = false,
+                                    error = mapped
+                                )
+                            }
+                        }
                     }
-                    _uiState.update { it.copy(isBusy = false, error = mapThrowableToError(err)) }
                 }
             } catch (e: CancellationException) {
                 isExitingRoom = false
@@ -270,13 +409,19 @@ class WatchPartySessionController(
         }
     }
 
+    fun exitClosingRoomLocally() {
+        if (!_uiState.value.isRoomClosing) return
+        clearActiveRoomState(notice = "Kapanmakta olan odadan yerel olarak çıkıldı.")
+    }
+
     fun sendHostPlaybackCommand(
         action: WatchPartyPlaybackAction,
         playbackPositionMs: Long,
         isPlaying: Boolean,
         playbackSpeed: Float = 1.0f,
         liveOffsetMs: Long = 0L,
-        content: WatchPartyContentDescriptor? = null
+        content: WatchPartyContentDescriptor? = null,
+        sourceContentId: String = ""
     ) {
         val state = _uiState.value
         val roomId = state.activeRoomId ?: return
@@ -284,55 +429,224 @@ class WatchPartySessionController(
             _uiState.update { it.copy(error = WatchPartyError.UnauthorizedHostAction) }
             return
         }
-        scope.launch {
-            try {
-                val result = gateway.sendPlaybackCommand(
-                    roomId = roomId,
-                    action = action,
-                    playbackPositionMs = playbackPositionMs,
-                    isPlaying = isPlaying,
-                    playbackSpeed = playbackSpeed,
-                    liveOffsetMs = liveOffsetMs,
-                    content = content
+        if (state.isRoomClosing || state.hostPremiumExpired || isExitingRoom) return
+
+        val resolvedSourceContentId = sourceContentId.ifBlank {
+            content?.contentId?.ifBlank { null }
+                ?: state.playbackState?.contentId?.ifBlank { null }
+                ?: state.room?.contentId.orEmpty()
+        }
+
+        hostCommandQueue.enqueue(
+            WatchPartyPendingHostCommand(
+                roomId = roomId,
+                action = action,
+                playbackPositionMs = playbackPositionMs.coerceAtLeast(0L),
+                isPlaying = isPlaying,
+                playbackSpeed = WatchPartySyncEngine.clampPlaybackSpeed(playbackSpeed),
+                liveOffsetMs = liveOffsetMs.coerceAtLeast(0L),
+                content = content,
+                sourceContentId = resolvedSourceContentId
+            )
+        )
+    }
+
+    private fun handleHostCommandFailure(
+        cmd: WatchPartyPendingHostCommand,
+        err: Throwable,
+        willRetryAfterCooldown: Boolean
+    ) {
+        val state = _uiState.value
+        if (state.activeRoomId != cmd.roomId) return
+        val mapped = mapThrowableToError(err)
+
+        val isAmbiguousNetworkOr5xx = mapped is WatchPartyError.NetworkUnavailable ||
+            (mapped is WatchPartyError.ServerError && mapped.httpCode in 500..599)
+
+        if (isAmbiguousNetworkOr5xx) {
+            val rtdbState = state.playbackState
+            if (isPlaybackStateReconciledWith(cmd, rtdbState, lastCommandSeqBeforeExecute)) {
+                uncertainCommand = null
+                uncertainSeqBefore = 0L
+                val confirmedSeq = rtdbState?.commandSequence ?: state.lastAppliedCommandSequence
+                _uiState.update { current ->
+                    if (current.activeRoomId != cmd.roomId) return@update current
+                    current.copy(
+                        lastAppliedCommandSequence = maxOf(current.lastAppliedCommandSequence, confirmedSeq),
+                        syncUncertain = false,
+                        error = null,
+                        notice = "Sunucu yanıtı gecikti ancak oda durumu gerçek zamanlı akışla doğrulandı."
+                    )
+                }
+                return
+            }
+
+            uncertainCommand = cmd
+            uncertainSeqBefore = lastCommandSeqBeforeExecute
+            _uiState.update { current ->
+                if (current.activeRoomId != cmd.roomId) return@update current
+                current.copy(
+                    syncUncertain = true,
+                    error = WatchPartyError.SyncUncertain(
+                        detail = "Ağ zaman aşımı veya sunucu hatası nedeniyle son oynatma komutunun uygulanıp uygulanmadığı doğrulanamadı. Lütfen 'Yeniden Senkronize Et' ile oda durumunu kontrol edin."
+                    ),
+                    notice = "Senkronizasyon durumu belirsiz. Eski komut otomatik tekrarlanmadı; 'Yeniden Senkronize Et' ile kontrol edebilirsiniz."
                 )
-                result.onSuccess { response ->
-                    _uiState.update { current ->
-                        current.copy(
-                            lastAppliedCommandSequence = maxOf(
-                                current.lastAppliedCommandSequence,
-                                response.commandSequence
-                            ),
-                            hostPremiumExpired = false,
-                            error = null
-                        )
-                    }
+            }
+            return
+        }
+
+        if (mapped is WatchPartyError.PremiumRequired) {
+            hostCommandQueue.clear()
+        }
+
+        _uiState.update { current ->
+            if (current.activeRoomId != cmd.roomId) return@update current
+            current.copy(
+                hostPremiumExpired = current.hostPremiumExpired || mapped is WatchPartyError.PremiumRequired,
+                error = mapped,
+                notice = if (willRetryAfterCooldown && mapped is WatchPartyError.RateLimited) {
+                    val waitSec = (mapped.retryAfterMs / 1_000L).coerceAtLeast(1L)
+                    "Hız sınırına ulaşıldı. Son oynatma komutu $waitSec sn sonra tek seferlik olarak gönderilecek."
+                } else {
+                    current.notice
+                }
+            )
+        }
+    }
+
+    private fun isPlaybackStateReconciledWith(
+        cmd: WatchPartyPendingHostCommand,
+        rtdbState: WatchPartyPlaybackState?,
+        seqBefore: Long
+    ): Boolean {
+        if (rtdbState == null) return false
+        if (rtdbState.roomId.isNotBlank() && rtdbState.roomId != cmd.roomId) return false
+        if (rtdbState.commandSequence <= seqBefore) return false
+
+        val expectedPlaying = when (cmd.action) {
+            WatchPartyPlaybackAction.PAUSE -> false
+            WatchPartyPlaybackAction.PLAY, WatchPartyPlaybackAction.RESUME -> true
+            else -> cmd.isPlaying
+        }
+        if (rtdbState.isPlaying != expectedPlaying) return false
+
+        val targetContentId = cmd.content?.contentId?.ifBlank { null }
+        if (targetContentId != null && rtdbState.contentId != targetContentId) return false
+
+        if (rtdbState.contentType == WatchPartyContentType.VOD) {
+            val posDiff = kotlin.math.abs(rtdbState.playbackPosition - cmd.playbackPositionMs)
+            if (posDiff > AMBIGUOUS_RECONCILE_POSITION_TOLERANCE_MS) return false
+        }
+        return true
+    }
+
+    fun sendChatMessage(
+        rawText: String,
+        onResult: ((Boolean) -> Unit)? = null
+    ) {
+        val state = _uiState.value
+        val roomId = state.activeRoomId ?: run {
+            onResult?.invoke(false)
+            return
+        }
+        if (state.isSendingMessage || state.isRoomClosing) {
+            onResult?.invoke(false)
+            return
+        }
+        scope.launch {
+            _uiState.update { it.copy(isSendingMessage = true) }
+            try {
+                val result = gateway.sendMessage(roomId = roomId, rawText = rawText)
+                result.onSuccess {
+                    _uiState.update { it.copy(isSendingMessage = false, error = null) }
+                    onResult?.invoke(true)
                 }.onFailure { err ->
-                    val mapped = mapThrowableToError(err)
-                    _uiState.update { current ->
-                        current.copy(
-                            hostPremiumExpired = current.hostPremiumExpired ||
-                                mapped is WatchPartyError.PremiumRequired,
-                            error = mapped
+                    _uiState.update {
+                        it.copy(
+                            isSendingMessage = false,
+                            error = mapThrowableToError(err)
                         )
                     }
+                    onResult?.invoke(false)
                 }
             } catch (e: CancellationException) {
+                _uiState.update { it.copy(isSendingMessage = false) }
+                onResult?.invoke(false)
                 throw e
             }
         }
     }
 
-    fun sendChatMessage(rawText: String) {
-        val roomId = _uiState.value.activeRoomId ?: return
-        scope.launch {
-            try {
-                val result = gateway.sendMessage(roomId = roomId, rawText = rawText)
-                result.onFailure { err ->
-                    _uiState.update { it.copy(error = mapThrowableToError(err)) }
+    /**
+     * Reflects verified Premium entitlement renewal/refresh in UI state.
+     * Does NOT bypass server-side enforcement: if the backend still responds with
+     * `PREMIUM_REQUIRED`, `sendHostPlaybackCommand` re-locks `hostPremiumExpired = true`.
+     */
+    fun syncVerifiedPremiumStatus(isPremiumActive: Boolean) {
+        if (!isPremiumActive) {
+            val currentState = _uiState.value
+            if (currentState.isInRoom && currentState.isHost) {
+                hostCommandQueue.clear()
+                _uiState.update { current ->
+                    if (!current.isInRoom || !current.isHost) {
+                        current
+                    } else {
+                        current.copy(
+                            hostPremiumExpired = true,
+                            error = WatchPartyError.PremiumRequired
+                        )
+                    }
                 }
-            } catch (e: CancellationException) {
-                throw e
             }
+            return
+        }
+        _uiState.update { current ->
+            if (!current.hostPremiumExpired && current.error !is WatchPartyError.PremiumRequired) {
+                current
+            } else {
+                current.copy(
+                    hostPremiumExpired = false,
+                    error = if (current.error is WatchPartyError.PremiumRequired) null else current.error
+                )
+            }
+        }
+    }
+
+    fun handleDeepLinkUri(rawUri: String?): Boolean {
+        val code = WatchPartyCodeValidator.extractDeepLinkRoomCode(rawUri) ?: return false
+        _uiState.update { current ->
+            current.copy(
+                pendingDeepLinkRoomCode = code,
+                notice = if (!current.isInRoom) {
+                    "Davet kodu hazır: $code. Katılmak için 'Odaya Katıl' butonuna dokunun."
+                } else {
+                    current.notice
+                }
+            )
+        }
+        return true
+    }
+
+    fun consumePendingDeepLinkCode() {
+        _uiState.update { it.copy(pendingDeepLinkRoomCode = null) }
+    }
+
+    fun reportContentUnavailable(contentTitle: String) {
+        _uiState.update {
+            it.copy(error = WatchPartyError.ContentUnavailable(contentTitle))
+        }
+    }
+
+    fun reportAmbiguousContent(contentTitle: String) {
+        _uiState.update {
+            it.copy(error = WatchPartyError.ContentAmbiguous(contentTitle))
+        }
+    }
+
+    fun reportGuestControlBlocked() {
+        _uiState.update {
+            it.copy(notice = "Oynatma kontrolü oda sahibindedir.")
         }
     }
 
@@ -388,7 +702,16 @@ class WatchPartySessionController(
     fun requestManualResync() {
         if (!_uiState.value.isInRoom) return
         forceResyncPending = true
-        _uiState.update { it.copy(notice = "Yayın oda ile yeniden senkronize ediliyor…") }
+        uncertainCommand = null
+        uncertainSeqBefore = 0L
+        _uiState.update { current ->
+            current.copy(
+                syncUncertain = false,
+                error = if (current.error is WatchPartyError.SyncUncertain) null else current.error,
+                resyncTriggerCount = current.resyncTriggerCount + 1L,
+                notice = "Yayın oda ile yeniden senkronize ediliyor…"
+            )
+        }
     }
 
     fun clearError() {
@@ -400,6 +723,7 @@ class WatchPartySessionController(
     }
 
     fun dispose() {
+        hostCommandQueue.clear()
         cancelAllRoomJobs()
     }
 
@@ -415,10 +739,13 @@ class WatchPartySessionController(
         firestoreRoomJobs += scope.launch {
             gateway.observeRoom(uid = uid, roomId = roomId)
                 .catch { err ->
-                    if (isExitingRoom) return@catch
                     if (err is WatchPartyFirestorePermissionRevokedException) {
+                        if (isExitingRoom) {
+                            firestoreRevokedDuringExit = true
+                            return@catch
+                        }
                         clearActiveRoomState(notice = "Oda sahibi Birlikte İzle odasını kapattı.")
-                    } else {
+                    } else if (!isExitingRoom) {
                         logError("observeRoom failed", err)
                         _uiState.update { it.copy(error = mapThrowableToError(err)) }
                     }
@@ -426,6 +753,11 @@ class WatchPartySessionController(
                 .collect { room ->
                     if (room == null) return@collect
                     if (!room.isActiveRoom) {
+                        if (isExitingRoom) {
+                            firestoreRevokedDuringExit = true
+                            _uiState.update { it.copy(room = room) }
+                            return@collect
+                        }
                         clearActiveRoomState(notice = "Oda sahibi Birlikte İzle odasını kapattı.")
                         return@collect
                     }
@@ -436,8 +768,12 @@ class WatchPartySessionController(
         firestoreRoomJobs += scope.launch {
             gateway.observeParticipants(uid = uid, roomId = roomId)
                 .catch { err ->
+                    if (err is WatchPartyFirestorePermissionRevokedException) {
+                        if (isExitingRoom) firestoreRevokedDuringExit = true
+                        return@catch
+                    }
                     if (!isExitingRoom) {
-                        logWarn("observeParticipants failed: ${err.message}")
+                        logWarn("observeParticipants failed: ${err::class.java.simpleName}")
                     }
                 }
                 .collect { participants ->
@@ -448,8 +784,12 @@ class WatchPartySessionController(
         firestoreRoomJobs += scope.launch {
             gateway.observeMessages(uid = uid, roomId = roomId)
                 .catch { err ->
+                    if (err is WatchPartyFirestorePermissionRevokedException) {
+                        if (isExitingRoom) firestoreRevokedDuringExit = true
+                        return@catch
+                    }
                     if (!isExitingRoom) {
-                        logWarn("observeMessages failed: ${err.message}")
+                        logWarn("observeMessages failed: ${err::class.java.simpleName}")
                     }
                 }
                 .collect { messages ->
@@ -491,6 +831,11 @@ class WatchPartySessionController(
                     _uiState.update { current ->
                         current.copy(
                             connectionState = newConnState,
+                            resyncTriggerCount = if (reconnected) {
+                                current.resyncTriggerCount + 1L
+                            } else {
+                                current.resyncTriggerCount
+                            },
                             notice = if (reconnected) {
                                 "Bağlantı yeniden kuruldu, yayın senkronize ediliyor…"
                             } else {
@@ -514,7 +859,11 @@ class WatchPartySessionController(
                 }
                 .collect { playbackState ->
                     if (playbackState == null) return@collect
+                    if (playbackState.roomId.isNotBlank() && playbackState.roomId != roomId) {
+                        return@collect
+                    }
                     _uiState.update { current ->
+                        if (current.activeRoomId != roomId) return@update current
                         val prevSeq = current.playbackState?.commandSequence ?: 0L
                         if (!forceResyncPending &&
                             playbackState.commandSequence > 0L &&
@@ -522,7 +871,29 @@ class WatchPartySessionController(
                         ) {
                             current
                         } else {
-                            current.copy(playbackState = playbackState)
+                            val pendingUncertain = uncertainCommand
+                            val reconciled = current.syncUncertain &&
+                                pendingUncertain != null &&
+                                isPlaybackStateReconciledWith(pendingUncertain, playbackState, uncertainSeqBefore)
+                            if (reconciled) {
+                                uncertainCommand = null
+                                uncertainSeqBefore = 0L
+                            }
+                            current.copy(
+                                playbackState = playbackState,
+                                lastAppliedCommandSequence = if (reconciled) {
+                                    maxOf(current.lastAppliedCommandSequence, playbackState.commandSequence)
+                                } else {
+                                    current.lastAppliedCommandSequence
+                                },
+                                syncUncertain = if (reconciled) false else current.syncUncertain,
+                                error = if (reconciled && current.error is WatchPartyError.SyncUncertain) null else current.error,
+                                notice = if (reconciled) {
+                                    "Oda durumu gerçek zamanlı akışla doğrulandı."
+                                } else {
+                                    current.notice
+                                }
+                            )
                         }
                     }
                 }
@@ -585,15 +956,20 @@ class WatchPartySessionController(
         notice: String? = null,
         error: WatchPartyError? = null
     ) {
+        hostCommandQueue.clear()
+        uncertainCommand = null
+        uncertainSeqBefore = 0L
         cancelAllRoomJobs()
         isExitingRoom = false
+        firestoreRevokedDuringExit = false
         forceResyncPending = false
         _uiState.update { current ->
             WatchPartyUiState(
                 currentUser = current.currentUser,
                 isRealtimeConfigured = gateway.isRealtimeDatabaseConfigured(),
                 notice = notice,
-                error = error
+                error = error,
+                pendingDeepLinkRoomCode = current.pendingDeepLinkRoomCode
             )
         }
     }
@@ -622,6 +998,7 @@ class WatchPartySessionController(
 
     companion object {
         private const val TAG = "WatchPartyViewModel"
+        private const val AMBIGUOUS_RECONCILE_POSITION_TOLERANCE_MS = 2_500L
     }
 }
 
@@ -653,14 +1030,16 @@ class WatchPartyViewModel(
         contentType: WatchPartyContentType = WatchPartyContentDescriptor.inferContentType(channel),
         initialPositionMs: Long = 0L,
         isPlaying: Boolean = true,
-        liveOffsetMs: Long = 0L
+        liveOffsetMs: Long = 0L,
+        playbackSpeed: Float = 1.0f
     ) {
         val descriptor = WatchPartyContentDescriptor.fromChannel(channel, contentType)
         controller.createRoom(
             content = descriptor,
             initialPositionMs = initialPositionMs,
             isPlaying = isPlaying,
-            liveOffsetMs = liveOffsetMs
+            liveOffsetMs = liveOffsetMs,
+            playbackSpeed = playbackSpeed
         )
     }
 
@@ -668,8 +1047,9 @@ class WatchPartyViewModel(
         content: WatchPartyContentDescriptor,
         initialPositionMs: Long = 0L,
         isPlaying: Boolean = true,
-        liveOffsetMs: Long = 0L
-    ) = controller.createRoom(content, initialPositionMs, isPlaying, liveOffsetMs)
+        liveOffsetMs: Long = 0L,
+        playbackSpeed: Float = 1.0f
+    ) = controller.createRoom(content, initialPositionMs, isPlaying, liveOffsetMs, playbackSpeed)
 
     fun joinRoom(rawCodeOrLink: String) = controller.joinRoom(rawCodeOrLink)
 
@@ -677,23 +1057,45 @@ class WatchPartyViewModel(
 
     fun closeRoom() = controller.closeRoom()
 
+    fun exitClosingRoomLocally() = controller.exitClosingRoomLocally()
+
     fun sendHostPlaybackCommand(
         action: WatchPartyPlaybackAction,
         playbackPositionMs: Long,
         isPlaying: Boolean,
         playbackSpeed: Float = 1.0f,
         liveOffsetMs: Long = 0L,
-        content: WatchPartyContentDescriptor? = null
+        content: WatchPartyContentDescriptor? = null,
+        sourceContentId: String = ""
     ) = controller.sendHostPlaybackCommand(
         action = action,
         playbackPositionMs = playbackPositionMs,
         isPlaying = isPlaying,
         playbackSpeed = playbackSpeed,
         liveOffsetMs = liveOffsetMs,
-        content = content
+        content = content,
+        sourceContentId = sourceContentId
     )
 
-    fun sendChatMessage(rawText: String) = controller.sendChatMessage(rawText)
+    fun sendChatMessage(
+        rawText: String,
+        onResult: ((Boolean) -> Unit)? = null
+    ) = controller.sendChatMessage(rawText, onResult)
+
+    fun syncVerifiedPremiumStatus(isPremiumActive: Boolean) =
+        controller.syncVerifiedPremiumStatus(isPremiumActive)
+
+    fun handleDeepLinkUri(rawUri: String?): Boolean = controller.handleDeepLinkUri(rawUri)
+
+    fun consumePendingDeepLinkCode() = controller.consumePendingDeepLinkCode()
+
+    fun reportContentUnavailable(contentTitle: String) =
+        controller.reportContentUnavailable(contentTitle)
+
+    fun reportAmbiguousContent(contentTitle: String) =
+        controller.reportAmbiguousContent(contentTitle)
+
+    fun reportGuestControlBlocked() = controller.reportGuestControlBlocked()
 
     fun evaluatePlayerTelemetry(
         telemetry: WatchPartyPlayerTelemetry,

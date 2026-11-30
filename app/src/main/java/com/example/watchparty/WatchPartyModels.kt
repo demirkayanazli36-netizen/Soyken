@@ -21,6 +21,9 @@ object WatchPartyConfig {
     const val MAX_JOIN_FAILURES_BEFORE_COOLDOWN = 5
     const val JOIN_COOLDOWN_MS = 15_000L
     const val MAX_OBSERVED_MESSAGES = 100L
+    const val MIN_HTTP_PLAYBACK_COMMAND_INTERVAL_MS = 550L
+    const val PLAYBACK_COMMAND_RATE_WINDOW_MS = 15_000L
+    const val MAX_HTTP_PLAYBACK_COMMANDS_PER_15SEC = 28
 
     const val INVITE_URI_SCHEME = "soykenplay"
     const val INVITE_URI_HOST = "watchparty"
@@ -264,6 +267,56 @@ object WatchPartyCodeValidator {
         val normalized = normalize(roomCode)
         return "${WatchPartyConfig.INVITE_URI_SCHEME}://${WatchPartyConfig.INVITE_URI_HOST}/join?code=$normalized"
     }
+
+    /**
+     * Strictly validates a Watch Party invite URI (`soykenplay://watchparty/join?code=XXXXXX`)
+     * and returns the normalized 6-character uppercase room code, or `null` if invalid.
+     * Never auto-joins or auto-creates a room.
+     */
+    fun extractDeepLinkRoomCode(rawUri: String?): String? {
+        val trimmed = rawUri?.trim().orEmpty()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val expectedPrefix =
+            "${WatchPartyConfig.INVITE_URI_SCHEME}://${WatchPartyConfig.INVITE_URI_HOST}"
+        if (!lower.startsWith(expectedPrefix)) return null
+
+        val afterHost = trimmed.substring(expectedPrefix.length)
+        if (afterHost.isNotEmpty() &&
+            !afterHost.startsWith("/") &&
+            !afterHost.startsWith("?")
+        ) {
+            return null
+        }
+
+        val queryPart = afterHost.substringAfter('?', "")
+        val codeFromQuery = queryPart
+            .split('&')
+            .mapNotNull { pair ->
+                val idx = pair.indexOf('=')
+                if (idx <= 0) return@mapNotNull null
+                val key = pair.substring(0, idx).trim().lowercase(Locale.ROOT)
+                val value = pair.substring(idx + 1).trim()
+                if (key == "code") value else null
+            }
+            .firstOrNull()
+
+        val rawCandidate = codeFromQuery ?: run {
+            val pathPart = afterHost.substringBefore('?').trim('/')
+            val segments = pathPart.split('/').filter { it.isNotBlank() }
+            if (segments.size == 2 && segments[0].equals("join", ignoreCase = true)) {
+                segments[1]
+            } else {
+                null
+            }
+        } ?: return null
+
+        val cleaned = rawCandidate
+            .replace("-", "")
+            .replace(" ", "")
+            .uppercase(Locale.ROOT)
+        return cleaned.takeIf { VALID_CODE_REGEX.matches(it) }
+    }
 }
 
 object WatchPartyMessageValidator {
@@ -433,7 +486,10 @@ data class WatchPartyPlayerTelemetry(
     val isDvrSupported: Boolean = false,
     val liveOffsetMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
-    val activeContentId: String = ""
+    val activeContentId: String = "",
+    val isReady: Boolean = true,
+    val isTimelineReady: Boolean = true,
+    val isBuffering: Boolean = false
 )
 
 sealed class WatchPartyError(
@@ -511,9 +567,24 @@ sealed class WatchPartyError(
         userMessage = "Sunucuya bağlanılamadı. İnternet bağlantınızı kontrol edip tekrar deneyin."
     )
 
+    data class AppCheckFailed(
+        val serverCode: String = "INVALID_APP_CHECK_TOKEN",
+        val detail: String = "Uygulama güvenlik doğrulaması (App Check) başarısız oldu. Lütfen tekrar deneyin."
+    ) : WatchPartyError(
+        code = serverCode.ifBlank { "INVALID_APP_CHECK_TOKEN" },
+        userMessage = detail.ifBlank {
+            "Uygulama güvenlik doğrulaması (App Check) başarısız oldu. Lütfen tekrar deneyin."
+        }
+    )
+
     data class ContentUnavailable(val contentTitle: String) : WatchPartyError(
         code = "CONTENT_UNAVAILABLE",
         userMessage = "\"$contentTitle\" içeriği mevcut listenizde bulunamadı. Kendi listenizden eşleşen yayını seçebilirsiniz."
+    )
+
+    data class ContentAmbiguous(val contentTitle: String) : WatchPartyError(
+        code = "CONTENT_AMBIGUOUS",
+        userMessage = "\"$contentTitle\" için listenizde birden fazla eşleşme bulundu. Lütfen doğru yayını manuel olarak seçin."
     )
 
     data object HostDisconnected : WatchPartyError(
@@ -524,10 +595,20 @@ sealed class WatchPartyError(
     data class ServerError(
         val httpCode: Int,
         val serverCode: String,
-        val detail: String
+        val detail: String,
+        val cleanupPending: Boolean = false
     ) : WatchPartyError(
         code = serverCode.ifBlank { "HTTP_$httpCode" },
         userMessage = detail.ifBlank { "Sunucu isteği işleyemedi ($httpCode)." }
+    )
+
+    data class SyncUncertain(
+        val detail: String = "Ağ zaman aşımı veya sunucu hatası nedeniyle son oynatma komutunun uygulanıp uygulanmadığı doğrulanamadı. Lütfen 'Yeniden Senkronize Et' ile oda durumunu kontrol edin."
+    ) : WatchPartyError(
+        code = "SYNC_UNCERTAIN",
+        userMessage = detail.ifBlank {
+            "Ağ zaman aşımı veya sunucu hatası nedeniyle son oynatma komutunun uygulanıp uygulanmadığı doğrulanamadı. Lütfen 'Yeniden Senkronize Et' ile oda durumunu kontrol edin."
+        }
     )
 
     data class Unknown(val detail: String) : WatchPartyError(

@@ -28,7 +28,8 @@ interface WatchPartyGateway {
         content: WatchPartyContentDescriptor,
         initialPositionMs: Long,
         isPlaying: Boolean,
-        liveOffsetMs: Long
+        liveOffsetMs: Long,
+        playbackSpeed: Float = 1.0f
     ): Result<CreateRoomResponse>
     suspend fun joinRoom(rawCodeOrLink: String): Result<JoinRoomResponse>
     suspend fun leaveRoom(roomId: String): Result<Unit>
@@ -42,6 +43,29 @@ interface WatchPartyGateway {
         liveOffsetMs: Long,
         content: WatchPartyContentDescriptor? = null
     ): Result<PlaybackCommandResponse>
+    suspend fun sendPlaybackCommandTracked(
+        roomId: String,
+        action: WatchPartyPlaybackAction,
+        playbackPositionMs: Long,
+        isPlaying: Boolean,
+        playbackSpeed: Float,
+        liveOffsetMs: Long,
+        content: WatchPartyContentDescriptor? = null,
+        onHttpAttempt: () -> Unit
+    ): Result<PlaybackCommandResponse> {
+        val result = sendPlaybackCommand(
+            roomId = roomId,
+            action = action,
+            playbackPositionMs = playbackPositionMs,
+            isPlaying = isPlaying,
+            playbackSpeed = playbackSpeed,
+            liveOffsetMs = liveOffsetMs,
+            content = content
+        )
+        val attempts = result.getOrNull()?.httpAttempts?.coerceAtLeast(1) ?: 1
+        repeat(attempts) { onHttpAttempt() }
+        return result
+    }
     suspend fun sendMessage(roomId: String, rawText: String): Result<SendMessageResponse>
     fun observeRoom(uid: String, roomId: String): Flow<WatchPartyRoom?>
     fun observeParticipants(uid: String, roomId: String): Flow<List<WatchPartyParticipant>>
@@ -121,7 +145,8 @@ class WatchPartyRepository(
         content: WatchPartyContentDescriptor,
         initialPositionMs: Long,
         isPlaying: Boolean,
-        liveOffsetMs: Long
+        liveOffsetMs: Long,
+        playbackSpeed: Float
     ): Result<CreateRoomResponse> {
         val user = currentSignedInUser() ?: return Result.failure(WatchPartyError.NotSignedIn)
         if (!isRealtimeDatabaseConfigured()) {
@@ -132,6 +157,7 @@ class WatchPartyRepository(
             initialPositionMs = initialPositionMs,
             isPlaying = isPlaying,
             liveOffsetMs = liveOffsetMs,
+            playbackSpeed = playbackSpeed,
             displayName = user.displayName
         )
     }
@@ -198,6 +224,28 @@ class WatchPartyRepository(
         liveOffsetMs: Long,
         content: WatchPartyContentDescriptor?
     ): Result<PlaybackCommandResponse> {
+        return sendPlaybackCommandTracked(
+            roomId = roomId,
+            action = action,
+            playbackPositionMs = playbackPositionMs,
+            isPlaying = isPlaying,
+            playbackSpeed = playbackSpeed,
+            liveOffsetMs = liveOffsetMs,
+            content = content,
+            onHttpAttempt = {}
+        )
+    }
+
+    override suspend fun sendPlaybackCommandTracked(
+        roomId: String,
+        action: WatchPartyPlaybackAction,
+        playbackPositionMs: Long,
+        isPlaying: Boolean,
+        playbackSpeed: Float,
+        liveOffsetMs: Long,
+        content: WatchPartyContentDescriptor?,
+        onHttpAttempt: () -> Unit
+    ): Result<PlaybackCommandResponse> {
         currentSignedInUser() ?: return Result.failure(WatchPartyError.NotSignedIn)
         if (!isRealtimeDatabaseConfigured()) {
             return Result.failure(WatchPartyError.RealtimeDatabaseNotConfigured)
@@ -209,7 +257,8 @@ class WatchPartyRepository(
             isPlaying = isPlaying,
             playbackSpeed = playbackSpeed,
             liveOffsetMs = liveOffsetMs,
-            content = content
+            content = content,
+            onHttpAttempt = onHttpAttempt
         )
     }
 
