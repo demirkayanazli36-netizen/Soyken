@@ -12,14 +12,8 @@ import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
-import com.example.data.model.Channel
 import com.example.data.parser.M3uParser
 import com.example.data.parser.StreamFormatKind
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.launch
-import okhttp3.Request
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -85,33 +79,18 @@ data class ServerSuccessProfile(
  *     series so watched/pre-buffered chunks play at 0ms independent of internet speed, while
  *     continuous live TV streams bypass disk writes for zero flash wear & zero I/O latency.
  *  2. Per-host IPTV server profile memory (`ServerSuccessProfile`) for instant 1st-try zapping.
- *  3. Proactive background DNS pre-resolution & HTTP/TLS keep-alive socket pre-connection across
- *     loaded M3U playlists and adjacent (`Next` / `Previous`) channels.
  */
 @OptIn(UnstableApi::class)
 object StreamAccelerator {
 
     private const val MEDIA_CACHE_DIR_NAME = "soyken_vod_media_cache"
     private const val MAX_VOD_DISK_CACHE_BYTES = 200L * 1024L * 1024L // 200 MB LRU cache
-    private const val MAX_PREWARM_PLAYLIST_HOSTS = 20
-    private const val MAX_SOCKET_WARM_ORIGINS = 4
-    private const val SOCKET_WARM_COOLDOWN_MS = 90_000L
-
-    private val acceleratorScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
 
     private val serverProfiles = ConcurrentHashMap<String, ServerSuccessProfile>()
-    private val warmedSocketOrigins = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var sharedVodCache: Cache? = null
     private val cacheInitLock = Any()
-
-    private val preConnectClient by lazy {
-        CloudflareDns.createHttpClient(
-            connectTimeoutMs = 2_500L,
-            readTimeoutMs = 2_500L
-        )
-    }
 
     /**
      * Returns true when [rawUrl] points to a VOD movie/series file whose byte ranges should be
@@ -238,7 +217,7 @@ object StreamAccelerator {
 
     internal fun buildProfileKey(rawUrl: String): String? {
         val clean = M3uParser.extractStreamRequestInfo(rawUrl).cleanUrl
-        val host = CloudflareDns.extractHostFromUrl(clean)?.lowercase() ?: return null
+        val host = MediaNetworkClient.extractHostFromUrl(clean)?.lowercase() ?: return null
         val kindTag = if (isCacheableVodUrl(clean)) "vod" else "live"
         return "$host|$kindTag"
     }
@@ -291,6 +270,16 @@ object StreamAccelerator {
         return serverProfiles[key]
     }
 
+    fun invalidateHost(host: String?) {
+        val norm = host?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+        serverProfiles.remove("$norm|live")
+        serverProfiles.remove("$norm|vod")
+    }
+
+    fun onNetworkChanged() {
+        serverProfiles.clear()
+    }
+
     fun clearServerProfilesForTesting() {
         serverProfiles.clear()
     }
@@ -322,96 +311,5 @@ object StreamAccelerator {
             if (ua == profile.userAgent) bonus += 2
             bonus
         }
-    }
-
-    /**
-     * Pre-resolves unique stream domains into [CloudflareDns] and warms keep-alive TCP/TLS sockets
-     * in [CloudflareDns.sharedConnectionPool] so tapping any channel starts with 0ms DNS & warm TCP/TLS.
-     */
-    fun preWarmPlaylistAsync(channels: List<Channel>) {
-        if (channels.isEmpty()) return
-        acceleratorScope.launch {
-            val sampleUrls = LinkedHashSet<String>()
-            for (ch in channels) {
-                val clean = M3uParser.extractStreamRequestInfo(ch.streamUrl).cleanUrl
-                if (clean.startsWith("http://", ignoreCase = true) ||
-                    clean.startsWith("https://", ignoreCase = true)
-                ) {
-                    sampleUrls.add(clean)
-                    if (sampleUrls.size >= 80) break
-                }
-            }
-
-            val uniqueHosts = LinkedHashSet<String>()
-            val uniqueOrigins = LinkedHashSet<String>()
-            for (url in sampleUrls) {
-                CloudflareDns.extractHostFromUrl(url)?.let { host ->
-                    if (uniqueHosts.size < MAX_PREWARM_PLAYLIST_HOSTS) {
-                        uniqueHosts.add(host)
-                    }
-                }
-                extractOriginPrefix(url)?.let { origin ->
-                    if (uniqueOrigins.size < MAX_SOCKET_WARM_ORIGINS) {
-                        uniqueOrigins.add(origin)
-                    }
-                }
-            }
-
-            // Pre-resolve DNS in parallel for unique playlist domains (avoid unsolicited HEAD /
-            // probes that can trigger strict IPTV panel rate limits or 1-connection locks).
-            for (host in uniqueHosts) {
-                if (!CloudflareDns.isIpLiteral(host) && !CloudflareDns.isHostCached(host)) {
-                    launch {
-                        runCatching { CloudflareDns.lookup(host) }
-                    }
-                }
-            }
-        }
-    }
-
-    /**
-     * Pre-warms DNS and keep-alive TCP/TLS connections for a target channel and its adjacent
-     * (`Next` / `Previous`) channels so zapping is instantaneous.
-     */
-    fun preWarmUrlsAsync(urls: List<String>) {
-        if (urls.isEmpty()) return
-        acceleratorScope.launch {
-            for (raw in urls.distinct().take(4)) {
-                val clean = M3uParser.extractStreamRequestInfo(raw).cleanUrl
-                if (!clean.startsWith("http://", ignoreCase = true) &&
-                    !clean.startsWith("https://", ignoreCase = true)
-                ) {
-                    continue
-                }
-                launch {
-                    runCatching { CloudflareDns.ensureConnectedForUrl(clean) }
-                }
-            }
-        }
-    }
-
-    private fun warmOriginSocketIfNeeded(origin: String) {
-        val key = origin.lowercase()
-        val now = System.currentTimeMillis()
-        val lastWarm = warmedSocketOrigins[key] ?: 0L
-        if (now - lastWarm < SOCKET_WARM_COOLDOWN_MS) return
-        warmedSocketOrigins[key] = now
-
-        runCatching {
-            val req = Request.Builder()
-                .url("$origin/")
-                .head()
-                .header("User-Agent", "IPTVSmartersPlayer")
-                .header("Connection", "keep-alive")
-                .build()
-            preConnectClient.newCall(req).execute().close()
-        }
-    }
-
-    private fun extractOriginPrefix(url: String): String? {
-        val schemeIdx = url.indexOf("://")
-        if (schemeIdx == -1) return null
-        val pathIdx = url.indexOf('/', schemeIdx + 3)
-        return if (pathIdx == -1) url else url.substring(0, pathIdx)
     }
 }

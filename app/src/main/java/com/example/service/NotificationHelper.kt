@@ -131,14 +131,4 @@ object NotificationHelper {
             false
         }
     }
-
-    fun showTestNotification(context: Context): Boolean {
-        val nowTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        return showProgramReminderNotification(
-            context = context,
-            channelName = "Soyken Play",
-            programTitle = nowTime,
-            notificationId = 9999
-        )
-    }
 }

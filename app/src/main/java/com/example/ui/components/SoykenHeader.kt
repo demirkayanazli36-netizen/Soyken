@@ -1,8 +1,18 @@
 package com.example.ui.components
 
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -11,32 +21,32 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import android.app.Activity
-import android.content.ActivityNotFoundException
-import android.content.Context
-import android.content.Intent
-import android.net.Uri
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BrightnessAuto
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Groups
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -45,10 +55,10 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SystemUpdateAlt
 import androidx.compose.material.icons.filled.WorkspacePremium
 import androidx.compose.material.icons.outlined.Flag
+import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,6 +78,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -76,10 +89,12 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.Playlist
 import com.example.ui.theme.SoykenGold
@@ -112,7 +127,8 @@ fun SoykenHeader(
     onThemeToggle: () -> Unit,
     onOpenImport: () -> Unit,
     onOpenPlaylists: () -> Unit,
-    onSendTestNotification: () -> Unit,
+    isCentralM3uInstalled: Boolean = false,
+    onLoadCentralM3u: () -> Unit = {},
     isNotificationsEnabled: Boolean = true,
     onNotificationsEnabledChange: (Boolean) -> Unit = {},
     isBackgroundPlayEnabled: Boolean = false,
@@ -124,11 +140,30 @@ fun SoykenHeader(
     onOpenWatchParty: () -> Unit = {},
     onOpenPrivacyPolicy: () -> Unit = {},
     onOpenReportIssue: () -> Unit = {},
+    onOpenFeatureRequest: () -> Unit = {},
     onOpenUpdateApp: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var isMenuExpanded by remember { mutableStateOf(false) }
+    val accordionController = remember { SmartMenuAccordionState() }
+    var expandedSection by remember { mutableStateOf<SmartMenuSection?>(null) }
+    val menuTriggerFocusRequester = remember { FocusRequester() }
+
+    fun closeMenu(restoreFocus: Boolean = true) {
+        isMenuExpanded = false
+        accordionController.collapseAll()
+        expandedSection = null
+        if (restoreFocus) {
+            runCatching { menuTriggerFocusRequester.requestFocus() }
+        }
+    }
+
+    fun openMenu() {
+        accordionController.collapseAll()
+        expandedSection = null
+        isMenuExpanded = true
+    }
 
     val themeLabel = when (themeMode) {
         ThemeMode.DARK -> "Karanlık Mod"
@@ -143,8 +178,8 @@ fun SoykenHeader(
 
     val neutralSwitchColors = SwitchDefaults.colors(
         checkedThumbColor = MaterialTheme.colorScheme.surface,
-        checkedTrackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f),
-        checkedBorderColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f),
+        checkedTrackColor = SoykenGold.copy(alpha = 0.88f),
+        checkedBorderColor = SoykenGold.copy(alpha = 0.88f),
         uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
         uncheckedTrackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
         uncheckedBorderColor = MaterialTheme.colorScheme.outline
@@ -156,7 +191,7 @@ fun SoykenHeader(
             .background(MaterialTheme.colorScheme.surface)
             .padding(horizontal = 16.dp, vertical = 12.dp)
     ) {
-        // Top Branding + Top-Right Settings Dropdown Trigger
+        // Top Branding + Top-Right Soyken Smart Menu Trigger
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
@@ -231,7 +266,6 @@ fun SoykenHeader(
 
             Spacer(modifier = Modifier.width(12.dp))
 
-            // Minimal, Text-Free Modern Settings & Actions Icon Button (Obsidian/Slate Neutral)
             val triggerContainerColor by animateColorAsState(
                 targetValue = if (isMenuExpanded) {
                     MaterialTheme.colorScheme.surfaceContainerHigh
@@ -243,7 +277,7 @@ fun SoykenHeader(
             )
             val triggerBorderColor by animateColorAsState(
                 targetValue = if (isMenuExpanded) {
-                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.28f)
+                    SoykenGold.copy(alpha = 0.7f)
                 } else {
                     MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
                 },
@@ -297,515 +331,348 @@ fun SoykenHeader(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(RoundedCornerShape(14.dp))
+                            .focusRequester(menuTriggerFocusRequester)
                             .soykenTvFocus(RoundedCornerShape(14.dp))
-                            .clickable(role = Role.Button) { isMenuExpanded = !isMenuExpanded }
+                            .clickable(role = Role.Button) {
+                                if (isMenuExpanded) closeMenu(restoreFocus = false) else openMenu()
+                            }
                             .semantics { contentDescription = "Ayarlar ve Menü" }
                             .testTag("top_right_settings_menu_button"),
                         contentAlignment = Alignment.Center
                     ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(triggerContainerColor)
-                            .border(
-                                width = 1.dp,
-                                color = triggerBorderColor,
-                                shape = RoundedCornerShape(13.dp)
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Crossfade(
-                            targetState = isMenuExpanded,
-                            animationSpec = tween(durationMillis = 180),
-                            label = "menuTriggerIcon"
-                        ) { expanded ->
-                            Icon(
-                                imageVector = if (expanded) Icons.Rounded.Close else Icons.Rounded.Tune,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(42.dp)
+                                .clip(RoundedCornerShape(13.dp))
+                                .background(triggerContainerColor)
+                                .border(
+                                    width = 1.dp,
+                                    color = triggerBorderColor,
+                                    shape = RoundedCornerShape(13.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Crossfade(
+                                targetState = isMenuExpanded,
+                                animationSpec = tween(durationMillis = 180),
+                                label = "menuTriggerIcon"
+                            ) { expanded ->
+                                Icon(
+                                    imageVector = if (expanded) Icons.Rounded.Close else Icons.Rounded.Tune,
+                                    contentDescription = null,
+                                    tint = if (expanded) SoykenGold else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
-                }
 
-                // Tonal elevation set to 0.dp so Material 3 does not tint the slate menu card yellow
-                DropdownMenu(
-                    expanded = isMenuExpanded,
-                    onDismissRequest = { isMenuExpanded = false },
-                    offset = DpOffset(x = 0.dp, y = 6.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    tonalElevation = 0.dp,
-                    shadowElevation = 14.dp,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)),
-                    modifier = Modifier
-                        .widthIn(min = 280.dp, max = 320.dp)
-                        .testTag("top_right_dropdown_menu")
-                ) {
-                    // Section 0: Soyken Premium Membership
-                    MenuSectionHeader("ÜYELİK")
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = if (isPremium) "Soyken Premium Aktif" else "Soyken Premium'a Geç",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Bold
-                                    ),
-                                    color = SoykenGold
-                                )
-                                Text(
-                                    text = if (isPremium) {
+                    // Soyken Smart Menu — Compact Animated Accordion Dropdown
+                    DropdownMenu(
+                        expanded = isMenuExpanded,
+                        onDismissRequest = { closeMenu(restoreFocus = true) },
+                        offset = DpOffset(x = 0.dp, y = 6.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        tonalElevation = 0.dp,
+                        shadowElevation = 16.dp,
+                        border = BorderStroke(1.dp, SoykenGold.copy(alpha = 0.32f)),
+                        modifier = Modifier
+                            .widthIn(min = 296.dp, max = 336.dp)
+                            .testTag("top_right_dropdown_menu")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 500.dp)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            // 1. ÜYELİK
+                            SmartMenuAccordionSection(
+                                section = SmartMenuSection.MEMBERSHIP,
+                                isExpanded = expandedSection == SmartMenuSection.MEMBERSHIP,
+                                onToggle = {
+                                    expandedSection = accordionController.toggle(SmartMenuSection.MEMBERSHIP)
+                                }
+                            ) {
+                                SmartMenuItemRow(
+                                    title = if (isPremium) "Soyken Premium Aktif" else "Soyken Premium",
+                                    subtitle = if (isPremium) {
                                         "4K Ultra HD, Turbo ve tüm özellikler açık"
                                     } else {
                                         "4K Ultra HD, Turbo bağlantı, sınırsız liste & PiP"
                                     },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    titleColor = SoykenGold,
+                                    icon = Icons.Default.WorkspacePremium,
+                                    isGoldAccent = true,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenPremium()
+                                    },
+                                    testTag = "menu_premium_button"
                                 )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(
-                                icon = Icons.Default.WorkspacePremium,
-                                isSubtleBrandAccent = true
-                            )
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onOpenPremium()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("menu_premium_button")
-                    )
 
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Birlikte İzle (Watch Party)",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (isPremium) {
+                                SmartMenuItemRow(
+                                    title = "Birlikte İzle (Watch Party)",
+                                    subtitle = if (isPremium) {
                                         "Oda kur veya davet koduyla katıl"
                                     } else {
                                         "Davet koduyla ücretsiz katıl • Oda kurma PRO"
                                     },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(
-                                icon = Icons.Default.Groups,
-                                isSubtleBrandAccent = true
-                            )
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onOpenWatchParty()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("menu_watch_party_button")
-                    )
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
-                    )
-
-                    // Section 1: Playlist Management
-                    MenuSectionHeader("LİSTE İŞLEMLERİ")
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "M3U / Liste Ekle",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "URL, dosya veya metin ile yeni liste ekle",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(
-                                icon = Icons.Default.Add,
-                                isSubtleBrandAccent = true
-                            )
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onOpenImport()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("add_playlist_button")
-                    )
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Oynatma Listelerim",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = activePlaylist?.name ?: "Liste seçilmedi",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.AutoMirrored.Filled.PlaylistPlay)
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onOpenPlaylists()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("playlists_button")
-                    )
-
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
-                    )
-
-                    // Section 2: App Settings
-                    MenuSectionHeader("UYGULAMA AYARLARI")
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Karanlık Mod / Tema",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = themeLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = themeIcon)
-                        },
-                        trailingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
-                                    .border(
-                                        width = 1.dp,
-                                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.8f),
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .padding(horizontal = 9.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = when (themeMode) {
-                                        ThemeMode.DARK -> "Koyu"
-                                        ThemeMode.LIGHT -> "Açık"
-                                        ThemeMode.SYSTEM -> "Oto"
+                                    icon = Icons.Default.Groups,
+                                    isGoldAccent = true,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenWatchParty()
                                     },
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    testTag = "menu_watch_party_button"
                                 )
                             }
-                        },
-                        onClick = { onThemeToggle() },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("theme_toggle_button")
-                    )
 
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Bildirim Ayarı",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
+                            // 2. LİSTE İŞLEMLERİ
+                            SmartMenuAccordionSection(
+                                section = SmartMenuSection.PLAYLISTS,
+                                isExpanded = expandedSection == SmartMenuSection.PLAYLISTS,
+                                onToggle = {
+                                    expandedSection = accordionController.toggle(SmartMenuSection.PLAYLISTS)
+                                }
+                            ) {
+                                SmartMenuItemRow(
+                                    title = "M3U / Liste Ekle",
+                                    subtitle = "URL, dosya veya metin ile yeni liste ekle",
+                                    icon = Icons.Default.Add,
+                                    isGoldAccent = true,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenImport()
+                                    },
+                                    testTag = "add_playlist_button"
                                 )
-                                Text(
-                                    text = if (isNotificationsEnabled) {
+
+                                SmartMenuItemRow(
+                                    title = "Oynatma Listelerim",
+                                    subtitle = activePlaylist?.name ?: "Liste seçilmedi",
+                                    icon = Icons.AutoMirrored.Filled.PlaylistPlay,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenPlaylists()
+                                    },
+                                    testTag = "playlists_button"
+                                )
+
+                                SmartMenuItemRow(
+                                    title = SmartMenuCopy.CENTRAL_M3U_TITLE,
+                                    subtitle = SmartMenuCopy.resolveCentralM3uSubtitle(isCentralM3uInstalled),
+                                    icon = Icons.Default.CloudDownload,
+                                    iconTint = SoykenGold,
+                                    isGoldAccent = true,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onLoadCentralM3u()
+                                    },
+                                    testTag = "load_central_m3u_button"
+                                )
+                            }
+
+                            // 3. UYGULAMA AYARLARI
+                            SmartMenuAccordionSection(
+                                section = SmartMenuSection.APP_SETTINGS,
+                                isExpanded = expandedSection == SmartMenuSection.APP_SETTINGS,
+                                onToggle = {
+                                    expandedSection = accordionController.toggle(SmartMenuSection.APP_SETTINGS)
+                                }
+                            ) {
+                                SmartMenuItemRow(
+                                    title = "Karanlık Mod / Tema",
+                                    subtitle = themeLabel,
+                                    icon = themeIcon,
+                                    trailing = {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.75f))
+                                                .border(
+                                                    width = 1.dp,
+                                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.8f),
+                                                    shape = RoundedCornerShape(8.dp)
+                                                )
+                                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(
+                                                text = when (themeMode) {
+                                                    ThemeMode.DARK -> "Koyu"
+                                                    ThemeMode.LIGHT -> "Açık"
+                                                    ThemeMode.SYSTEM -> "Oto"
+                                                },
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+                                    },
+                                    onClick = { onThemeToggle() },
+                                    testTag = "theme_toggle_button"
+                                )
+
+                                SmartMenuItemRow(
+                                    title = "Bildirim Ayarı",
+                                    subtitle = if (isNotificationsEnabled) {
                                         "Yayın hatırlatıcıları açık"
                                     } else {
                                         "Yayın hatırlatıcıları kapalı"
                                     },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    icon = if (isNotificationsEnabled) {
+                                        Icons.Default.NotificationsActive
+                                    } else {
+                                        Icons.Default.NotificationsOff
+                                    },
+                                    trailing = {
+                                        Switch(
+                                            checked = isNotificationsEnabled,
+                                            onCheckedChange = { onNotificationsEnabledChange(it) },
+                                            modifier = Modifier.scale(0.76f),
+                                            colors = neutralSwitchColors
+                                        )
+                                    },
+                                    onClick = { onNotificationsEnabledChange(!isNotificationsEnabled) },
+                                    testTag = "notification_button"
                                 )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(
-                                icon = if (isNotificationsEnabled) {
-                                    Icons.Default.NotificationsActive
-                                } else {
-                                    Icons.Default.NotificationsOff
-                                }
-                            )
-                        },
-                        trailingIcon = {
-                            Switch(
-                                checked = isNotificationsEnabled,
-                                onCheckedChange = { onNotificationsEnabledChange(it) },
-                                modifier = Modifier.scale(0.78f),
-                                colors = neutralSwitchColors
-                            )
-                        },
-                        onClick = { onNotificationsEnabledChange(!isNotificationsEnabled) },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("notification_button")
-                    )
 
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Test Bildirimi Gönder",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Bildirim görünümünü test et",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.Default.Notifications)
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onSendTestNotification()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("send_test_notification_menu_item")
-                    )
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "Arka Planda Mini Oynatma",
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    if (!isPremium) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        ProMiniPill()
-                                    }
-                                }
-                                Text(
-                                    text = when {
+                                SmartMenuItemRow(
+                                    title = "Arka Planda Mini Oynatma",
+                                    subtitle = when {
                                         !isPremium -> "Premium özellik • Mini pencere & PiP"
                                         isBackgroundPlayEnabled -> "PiP penceresi aktif"
                                         else -> "PiP penceresi kapalı"
                                     },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    showProBadge = !isPremium,
+                                    icon = Icons.Default.PictureInPictureAlt,
+                                    trailing = {
+                                        Switch(
+                                            checked = isBackgroundPlayEnabled,
+                                            onCheckedChange = { onBackgroundPlayChange(it) },
+                                            modifier = Modifier.scale(0.76f),
+                                            colors = neutralSwitchColors
+                                        )
+                                    },
+                                    onClick = { onBackgroundPlayChange(!isBackgroundPlayEnabled) },
+                                    testTag = "background_play_menu_item"
                                 )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.Default.PictureInPictureAlt)
-                        },
-                        trailingIcon = {
-                            Switch(
-                                checked = isBackgroundPlayEnabled,
-                                onCheckedChange = { onBackgroundPlayChange(it) },
-                                modifier = Modifier.scale(0.78f),
-                                colors = neutralSwitchColors
-                            )
-                        },
-                        onClick = { onBackgroundPlayChange(!isBackgroundPlayEnabled) },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("background_play_menu_item")
-                    )
 
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = "Turbo Hızlı Bağlantı",
-                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    if (!isPremium) {
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        ProMiniPill()
-                                    }
-                                }
-                                Text(
-                                    text = when {
+                                SmartMenuItemRow(
+                                    title = "Turbo Hızlı Bağlantı",
+                                    subtitle = when {
                                         !isPremium -> "Premium özellik • 200 MB önbellek & Turbo"
                                         isTurboStreamEnabled -> "Anında açılış & donma önleyici açık"
                                         else -> "Standart akış tamponu aktif"
                                     },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    showProBadge = !isPremium,
+                                    icon = Icons.Default.Bolt,
+                                    trailing = {
+                                        Switch(
+                                            checked = isTurboStreamEnabled,
+                                            onCheckedChange = { onTurboStreamChange(it) },
+                                            modifier = Modifier.scale(0.76f),
+                                            colors = neutralSwitchColors
+                                        )
+                                    },
+                                    onClick = { onTurboStreamChange(!isTurboStreamEnabled) },
+                                    testTag = "turbo_stream_menu_item"
                                 )
                             }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.Default.Bolt)
-                        },
-                        trailingIcon = {
-                            Switch(
-                                checked = isTurboStreamEnabled,
-                                onCheckedChange = { onTurboStreamChange(it) },
-                                modifier = Modifier.scale(0.78f),
-                                colors = neutralSwitchColors
+
+                            // 4. DESTEK & BİLGİ
+                            SmartMenuAccordionSection(
+                                section = SmartMenuSection.SUPPORT_INFO,
+                                isExpanded = expandedSection == SmartMenuSection.SUPPORT_INFO,
+                                onToggle = {
+                                    expandedSection = accordionController.toggle(SmartMenuSection.SUPPORT_INFO)
+                                }
+                            ) {
+                                SmartMenuItemRow(
+                                    title = "Uygulamayı Güncelle",
+                                    subtitle = "Google Play üzerinden son sürümü indir",
+                                    icon = Icons.Default.SystemUpdateAlt,
+                                    trailing = {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        if (onOpenUpdateApp != null) {
+                                            onOpenUpdateApp()
+                                        } else {
+                                            openPlayStoreUpdatePage(context)
+                                        }
+                                    },
+                                    testTag = "update_app_button"
+                                )
+
+                                SmartMenuItemRow(
+                                    title = "Sorun Bildir",
+                                    subtitle = "Kopya yayın veya akış hatası bildir",
+                                    icon = Icons.Outlined.Flag,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenReportIssue()
+                                    },
+                                    testTag = "header_report_issue_button"
+                                )
+
+                                SmartMenuItemRow(
+                                    title = SmartMenuCopy.FEATURE_REQUEST_TITLE,
+                                    subtitle = SmartMenuCopy.FEATURE_REQUEST_SUBTITLE,
+                                    icon = Icons.Outlined.Lightbulb,
+                                    iconTint = SoykenGold,
+                                    isGoldAccent = true,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenFeatureRequest()
+                                    },
+                                    testTag = "feature_request_menu_item"
+                                )
+
+                                SmartMenuItemRow(
+                                    title = "Gizlilik Politikası",
+                                    subtitle = "Veri güvenliği ve kullanım ilkeleri",
+                                    icon = Icons.Default.Shield,
+                                    onClick = {
+                                        closeMenu(restoreFocus = false)
+                                        onOpenPrivacyPolicy()
+                                    },
+                                    testTag = "privacy_policy_button"
+                                )
+                            }
+
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
                             )
-                        },
-                        onClick = { onTurboStreamChange(!isTurboStreamEnabled) },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("turbo_stream_menu_item")
-                    )
 
-                    HorizontalDivider(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
-                    )
-
-                    // Section 3: Support & Privacy
-                    MenuSectionHeader("DESTEK & BİLGİ")
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Uygulamayı Güncelle",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Google Play üzerinden son sürümü indir",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.Default.SystemUpdateAlt)
-                        },
-                        trailingIcon = {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-                                modifier = Modifier.size(16.dp)
+                            // Dynamic App Version Footer
+                            Text(
+                                text = SmartMenuCopy.formatDynamicVersionFooter(BuildConfig.VERSION_NAME),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Medium,
+                                    letterSpacing = 0.4.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .testTag("smart_menu_version_footer")
                             )
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            if (onOpenUpdateApp != null) {
-                                onOpenUpdateApp()
-                            } else {
-                                openPlayStoreUpdatePage(context)
-                            }
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("update_app_button")
-                    )
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Sorun Bildir",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Kopya yayın veya akış hatası bildir",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.Outlined.Flag)
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onOpenReportIssue()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                        modifier = Modifier.testTag("header_report_issue_button")
-                    )
-
-                    DropdownMenuItem(
-                        text = {
-                            Column {
-                                Text(
-                                    text = "Gizlilik Politikası",
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Veri güvenliği ve kullanım ilkeleri",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        leadingIcon = {
-                            MenuIconBadge(icon = Icons.Default.Shield)
-                        },
-                        onClick = {
-                            isMenuExpanded = false
-                            onOpenPrivacyPolicy()
-                        },
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        modifier = Modifier.testTag("privacy_policy_button")
-                    )
+                        }
+                    }
                 }
-            }
             }
         }
 
@@ -868,8 +735,171 @@ fun SoykenHeader(
 }
 
 @Composable
+private fun SmartMenuAccordionSection(
+    section: SmartMenuSection,
+    isExpanded: Boolean,
+    onToggle: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val headerShape = RoundedCornerShape(12.dp)
+    val headerBg by animateColorAsState(
+        targetValue = if (isExpanded) {
+            SoykenGold.copy(alpha = 0.13f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "accordionHeaderBg_${section.name}"
+    )
+    val headerBorder by animateColorAsState(
+        targetValue = if (isExpanded) {
+            SoykenGold.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+        },
+        animationSpec = tween(durationMillis = 180),
+        label = "accordionHeaderBorder_${section.name}"
+    )
+
+    Column(
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clip(headerShape)
+                .background(headerBg)
+                .border(1.dp, headerBorder, headerShape)
+                .soykenTvFocus(headerShape)
+                .clickable(role = Role.Button) { onToggle() }
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .testTag(section.testTag),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isExpanded) SoykenGold else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                        )
+                )
+                Text(
+                    text = section.title,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.8.sp
+                    ),
+                    color = if (isExpanded) SoykenGold else MaterialTheme.colorScheme.onSurface
+                )
+            }
+
+            Icon(
+                imageVector = if (isExpanded) {
+                    Icons.Default.KeyboardArrowUp
+                } else {
+                    Icons.Default.KeyboardArrowDown
+                },
+                contentDescription = if (isExpanded) "${section.title} kapat" else "${section.title} aç",
+                tint = if (isExpanded) SoykenGold else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        AnimatedVisibility(
+            visible = isExpanded,
+            enter = expandVertically(animationSpec = tween(durationMillis = 200)) +
+                fadeIn(animationSpec = tween(durationMillis = 180)),
+            exit = shrinkVertically(animationSpec = tween(durationMillis = 180)) +
+                fadeOut(animationSpec = tween(durationMillis = 140))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp, bottom = 4.dp, start = 4.dp, end = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                content = content
+            )
+        }
+    }
+}
+
+@Composable
+private fun SmartMenuItemRow(
+    title: String,
+    subtitle: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    testTag: String,
+    titleColor: Color = MaterialTheme.colorScheme.onSurface,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
+    isGoldAccent: Boolean = false,
+    showProBadge: Boolean = false,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    val itemShape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 50.dp)
+            .clip(itemShape)
+            .soykenTvFocus(itemShape)
+            .clickable(role = Role.Button) { onClick() }
+            .padding(horizontal = 8.dp, vertical = 7.dp)
+            .testTag(testTag),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        MenuIconBadge(
+            icon = icon,
+            iconTint = iconTint,
+            isSubtleBrandAccent = isGoldAccent
+        )
+
+        Spacer(modifier = Modifier.width(10.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = titleColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (showProBadge) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    ProMiniPill()
+                }
+            }
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (trailing != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            trailing()
+        }
+    }
+}
+
+@Composable
 private fun MenuIconBadge(
     icon: ImageVector,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
     isSubtleBrandAccent: Boolean = false
 ) {
     Box(
@@ -878,7 +908,7 @@ private fun MenuIconBadge(
             .clip(RoundedCornerShape(10.dp))
             .background(
                 if (isSubtleBrandAccent) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    SoykenGold.copy(alpha = 0.16f)
                 } else {
                     MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
                 }
@@ -886,7 +916,7 @@ private fun MenuIconBadge(
             .border(
                 width = 1.dp,
                 color = if (isSubtleBrandAccent) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                    SoykenGold.copy(alpha = 0.4f)
                 } else {
                     MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
                 },
@@ -897,24 +927,10 @@ private fun MenuIconBadge(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
+            tint = iconTint,
             modifier = Modifier.size(18.dp)
         )
     }
-}
-
-@Composable
-private fun MenuSectionHeader(title: String) {
-    Text(
-        text = title,
-        style = MaterialTheme.typography.labelSmall.copy(
-            fontWeight = FontWeight.Bold,
-            fontSize = 10.sp,
-            letterSpacing = 0.8.sp
-        ),
-        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
-        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
-    )
 }
 
 @Composable

@@ -5,7 +5,7 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
-import com.example.data.network.CloudflareDns
+import com.example.data.network.MediaNetworkClient
 import com.example.service.FirebaseAppCheckConfig
 import com.example.service.NotificationHelper
 import com.example.service.ReminderScheduler
@@ -20,7 +20,8 @@ class SoykenPlayApplication : Application(), ImageLoaderFactory {
         }
         NotificationHelper.createNotificationChannels(this)
         ReminderScheduler.bootstrapAsync(this)
-        runCatching { CloudflareDns.warmUpAsync() }
+        runCatching { MediaNetworkClient.cleanupLegacyDnsPreferences(this) }
+        runCatching { MediaNetworkClient.attachSmartConnect(this) }
     }
 
     override fun newImageLoader(): ImageLoader {
@@ -32,7 +33,7 @@ class SoykenPlayApplication : Application(), ImageLoaderFactory {
         }
         return ImageLoader.Builder(this)
             .okHttpClient {
-                CloudflareDns.createHttpClient(
+                MediaNetworkClient.createHttpClient(
                     connectTimeoutMs = 6_000L,
                     readTimeoutMs = 10_000L,
                     customDispatcher = logoDispatcher

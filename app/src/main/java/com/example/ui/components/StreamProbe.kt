@@ -2,7 +2,7 @@ package com.example.ui.components
 
 import android.content.Context
 import android.net.Uri
-import com.example.data.network.CloudflareDns
+import com.example.data.network.MediaNetworkClient
 import com.example.data.network.StreamDiagnostics
 import com.example.data.network.StreamFailureDiagnosis
 import com.example.data.parser.M3uParser
@@ -17,7 +17,6 @@ import okhttp3.Request
 import java.io.File
 import java.net.SocketTimeoutException
 import java.net.URI
-import java.util.concurrent.TimeUnit
 
 internal data class ResolvedStreamCandidate(
     val url: String,
@@ -58,17 +57,19 @@ object StreamProbe {
     private const val PROBE_TOTAL_BUDGET_MS = 10_000L
 
     private val probeClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .dns(CloudflareDns)
-            .cookieJar(CloudflareDns.sharedCookieJar)
-            .connectionPool(CloudflareDns.sharedConnectionPool)
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(3_500, TimeUnit.MILLISECONDS)
-            .callTimeout(5, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .followSslRedirects(true)
-            .retryOnConnectionFailure(false)
-            .build()
+        MediaNetworkClient.createProbeHttpClient(
+            connectTimeoutMs = 3_000L,
+            readTimeoutMs = 3_500L,
+            callTimeoutMs = 5_000L
+        )
+    }
+
+    /**
+     * Immediately cancels all active StreamProbe OkHttp calls (e.g. on shared 45s recovery
+     * budget exhaustion, channel switch, or player disposal).
+     */
+    fun cancelActiveProbes() {
+        runCatching { probeClient.dispatcher.cancelAll() }
     }
 
     fun extractOrigin(url: String): String? {
@@ -225,45 +226,45 @@ object StreamProbe {
 
     internal suspend fun resolveFallbackStream(
         context: Context,
-        rawStreamUrl: String
+        rawStreamUrl: String,
+        maxBudgetMs: Long = PROBE_TOTAL_BUDGET_MS
     ): ProbeResolutionResult = withContext(Dispatchers.IO) {
         val reqInfo = M3uParser.extractStreamRequestInfo(rawStreamUrl)
         val endpoints = M3uParser.buildPlaybackEndpoints(rawStreamUrl)
         if (endpoints.isEmpty()) return@withContext ProbeResolutionResult()
 
+        val effectiveBudgetMs = maxBudgetMs.coerceIn(500L, PROBE_TOTAL_BUDGET_MS)
         val probeStartMs = System.currentTimeMillis()
         var bestPrimaryStatus: Int? = null
 
-        val result = withTimeoutOrNull(PROBE_TOTAL_BUDGET_MS) {
-            // Connect to 1dot1dot1dot1.cloudflare-dns.com first before probing M3U endpoints
-            CloudflareDns.ensureConnectedForUrl(reqInfo.cleanUrl)
+        val result = try {
+            withTimeoutOrNull(effectiveBudgetMs) {
+                // Probe distinct candidate URLs, prioritizing non-synthetic URLs first (strictly bounded)
+                val orderedProbeUrls = (
+                    endpoints.filter { !it.isSyntheticFallback }.map { it.url to false } +
+                        endpoints.filter { it.isSyntheticFallback }.map { it.url to true }
+                    ).distinctBy { it.first }.take(5)
 
-            // Probe distinct candidate URLs, prioritizing non-synthetic URLs first (strictly bounded)
-            val orderedProbeUrls = (
-                endpoints.filter { !it.isSyntheticFallback }.map { it.url to false } +
-                    endpoints.filter { it.isSyntheticFallback }.map { it.url to true }
-                ).distinctBy { it.first }.take(5)
+                val userAgentProfiles = buildList {
+                    reqInfo.customUserAgent?.takeIf { it.isNotBlank() }?.let { add(it to false) }
+                    add(UA_SMARTERS to false)
+                    add(UA_CHROME_ANDROID to true) // Includes Referer + Origin
+                    add(UA_VLC to false)
+                }.distinctBy { it.first }.take(3)
 
-            val userAgentProfiles = buildList {
-                reqInfo.customUserAgent?.takeIf { it.isNotBlank() }?.let { add(it to false) }
-                add(UA_SMARTERS to false)
-                add(UA_CHROME_ANDROID to true) // Includes Referer + Origin
-                add(UA_VLC to false)
-            }.distinctBy { it.first }.take(3)
+                val deadOrigins = HashSet<String>()
+                val liveOrigins = HashSet<String>()
 
-            val deadOrigins = HashSet<String>()
-            val liveOrigins = HashSet<String>()
-
-            for ((probeUrl, isSynthetic) in orderedProbeUrls) {
-                coroutineContext.ensureActive()
-                if (System.currentTimeMillis() - probeStartMs >= PROBE_TOTAL_BUDGET_MS) break
-                val origin = extractOrigin(probeUrl)
-                if (origin != null && origin in deadOrigins) continue
-                var sawOriginFailure = false
-
-                for ((ua, addBrowserReferer) in userAgentProfiles) {
+                for ((probeUrl, isSynthetic) in orderedProbeUrls) {
                     coroutineContext.ensureActive()
-                    if (sawOriginFailure || System.currentTimeMillis() - probeStartMs >= PROBE_TOTAL_BUDGET_MS) break
+                    if (System.currentTimeMillis() - probeStartMs >= effectiveBudgetMs) break
+                    val origin = extractOrigin(probeUrl)
+                    if (origin != null && origin in deadOrigins) continue
+                    var sawOriginFailure = false
+
+                    for ((ua, addBrowserReferer) in userAgentProfiles) {
+                        coroutineContext.ensureActive()
+                        if (sawOriginFailure || System.currentTimeMillis() - probeStartMs >= effectiveBudgetMs) break
 
                 val headers = LinkedHashMap<String, String>()
                 headers["Accept"] = "*/*"
@@ -299,6 +300,18 @@ object StreamProbe {
                                 responseCode = code,
                                 userAgent = ua
                             )
+                            if (code == 429) {
+                                val retryAfterMs = com.example.data.network.smartconnect.SmartDnsResolver.recoveryController
+                                    .parseRetryAfterHeaderMs(resp.header("Retry-After"))
+                                if (retryAfterMs != null && retryAfterMs > 0L) {
+                                    com.example.data.network.smartconnect.SmartDnsResolver.recoveryController
+                                        .recordRateLimitCooldown(MediaNetworkClient.extractHostFromUrl(probeUrl), retryAfterMs)
+                                }
+                                return@withTimeoutOrNull ProbeResolutionResult(
+                                    resolved = null,
+                                    confirmedHttpStatus = 429
+                                )
+                            }
                             return@use
                         }
 
@@ -500,6 +513,9 @@ object StreamProbe {
                 resolved = null,
                 confirmedHttpStatus = bestPrimaryStatus
             )
+        }
+        } finally {
+            cancelActiveProbes()
         }
 
         result ?: ProbeResolutionResult(

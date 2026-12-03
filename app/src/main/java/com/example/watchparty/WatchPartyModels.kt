@@ -138,32 +138,58 @@ data class WatchPartyContentDescriptor(
         private val NON_ALNUM_REGEX = Regex("""[^a-z0-9\s]""")
         private val MULTISPACE_REGEX = Regex("""\s+""")
         private val VOD_EXTENSION_REGEX = Regex(
-            """\.(mp4|mkv|avi|mov|m4v|webm)(\?.*)?$""",
+            """\.(mp4|mkv|avi|mov|m4v|webm)$""",
             RegexOption.IGNORE_CASE
         )
         private val VOD_PATH_REGEX = Regex(
-            """/(movie|movies|vod|series|film|dizi)/""",
+            """/(movie|movies|vod|series|film|films|dizi|diziler|sinema|cinema|episode|episodes|ondemand|on-demand)(/|$)""",
             RegexOption.IGNORE_CASE
         )
+        private val EXPLICIT_LIVE_URL_REGEX = Regex(
+            """(/live/|\.ts$|/mpegts$|live\.php$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val COMBINING_MARKS_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+
+        /**
+         * Locale-independent Turkish & Unicode normalizer that safely handles
+         * `İ` (U+0130), `I`, `ı` (U+0131), decomposed combining dot above (`I\u0307`),
+         * and Turkish diacritics (`Ğ/Ü/Ş/Ö/Ç`) without depending on device locale.
+         */
+        fun normalizeTurkishForMatch(raw: String): String {
+            if (raw.isEmpty()) return ""
+            val nfc = Normalizer.normalize(raw, Normalizer.Form.NFC)
+            val folded = buildString(nfc.length) {
+                for (ch in nfc) {
+                    when (ch) {
+                        'İ', 'I', 'ı' -> append('i')
+                        'Ğ', 'ğ' -> append('g')
+                        'Ü', 'ü' -> append('u')
+                        'Ş', 'ş' -> append('s')
+                        'Ö', 'o', 'ö' -> append('o')
+                        'Ç', 'ç' -> append('c')
+                        else -> append(ch)
+                    }
+                }
+            }.lowercase(Locale.ROOT)
+            return Normalizer.normalize(folded, Normalizer.Form.NFD)
+                .replace(COMBINING_MARKS_REGEX, "")
+        }
+
+        /**
+         * Strips Kodi/IPTV pipe header suffixes (`|User-Agent=...`), fragments (`#...`),
+         * and query parameters (`?...`) before inspecting URL paths or file extensions.
+         */
+        fun stripUrlDecorations(rawUrl: String): String {
+            return rawUrl.trim()
+                .substringBefore('|')
+                .substringBefore('#')
+                .substringBefore('?')
+                .trim()
+        }
 
         fun normalizeTitle(rawTitle: String): String {
-            val turkishLower = rawTitle
-                .replace('İ', 'i')
-                .replace('I', 'i')
-                .replace('ı', 'i')
-                .replace('Ğ', 'g')
-                .replace('ğ', 'g')
-                .replace('Ü', 'u')
-                .replace('ü', 'u')
-                .replace('Ş', 's')
-                .replace('ş', 's')
-                .replace('Ö', 'o')
-                .replace('ö', 'o')
-                .replace('Ç', 'c')
-                .replace('ç', 'c')
-                .lowercase(Locale.ROOT)
-            val decomposed = Normalizer.normalize(turkishLower, Normalizer.Form.NFD)
-                .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+            val decomposed = normalizeTurkishForMatch(rawTitle)
             val stripped = decomposed
                 .replace(NON_ALNUM_REGEX, " ")
                 .replace(QUALITY_NOISE_REGEX, " ")
@@ -175,21 +201,106 @@ data class WatchPartyContentDescriptor(
         }
 
         fun inferContentType(channel: Channel): WatchPartyContentType {
-            val categoryLower = channel.category.lowercase(Locale.ROOT)
-            val url = channel.streamUrl
-            val looksLikeVodCategory = categoryLower.contains("film") ||
-                categoryLower.contains("movie") ||
-                categoryLower.contains("vod") ||
-                categoryLower.contains("dizi") ||
-                categoryLower.contains("series") ||
-                categoryLower.contains("sinema")
-            val looksLikeVodStream = VOD_EXTENSION_REGEX.containsMatchIn(url) ||
-                VOD_PATH_REGEX.containsMatchIn(url)
-            return if (looksLikeVodCategory || looksLikeVodStream) {
+            val cleanUrl = stripUrlDecorations(channel.streamUrl)
+            val looksLikeVodStream = VOD_EXTENSION_REGEX.containsMatchIn(cleanUrl) ||
+                VOD_PATH_REGEX.containsMatchIn(cleanUrl)
+            if (looksLikeVodStream) {
+                return WatchPartyContentType.VOD
+            }
+
+            val looksLikeExplicitLiveUrl = EXPLICIT_LIVE_URL_REGEX.containsMatchIn(cleanUrl)
+            val categoryNormalized = normalizeTurkishForMatch(channel.category)
+            val looksLikeVodCategory = categoryNormalized.contains("film") ||
+                categoryNormalized.contains("movie") ||
+                categoryNormalized.contains("vod") ||
+                categoryNormalized.contains("dizi") ||
+                categoryNormalized.contains("series") ||
+                categoryNormalized.contains("sinema") ||
+                categoryNormalized.contains("cinema")
+
+            return if (looksLikeVodCategory && !looksLikeExplicitLiveUrl) {
                 WatchPartyContentType.VOD
             } else {
                 WatchPartyContentType.LIVE_TV
             }
+        }
+
+        /**
+         * Resolves the authoritative content type for [channel], preferring verified ready
+         * ExoPlayer timeline telemetry over static category/URL heuristics.
+         *
+         * Rules:
+         * - Ready timeline with `isLive == true` -> `LIVE_TV` (preserves DVR Live TV even when
+         *   `durationMs > 0` or `positionMs > 0`).
+         * - Ready timeline with `!isLive && durationMs > 0L` -> `VOD` (no minimum duration threshold,
+         *   supports short VOD clips as well as HLS/DASH/MP4/MKV/extensionless VOD).
+         * - Unready player (`!isReady || !isTimelineReady`) -> falls back to [inferContentType]
+         *   without forcing `LIVE_TV`.
+         */
+        fun resolveEffectiveContentType(
+            channel: Channel,
+            telemetry: WatchPartyPlayerTelemetry?
+        ): WatchPartyContentType {
+            if (telemetry != null && telemetry.isReady && telemetry.isTimelineReady) {
+                return when {
+                    telemetry.isLive -> WatchPartyContentType.LIVE_TV
+                    telemetry.durationMs > 0L -> WatchPartyContentType.VOD
+                    else -> inferContentType(channel)
+                }
+            }
+            return inferContentType(channel)
+        }
+
+        /**
+         * Computes the deterministic `contentId` for the opposite [WatchPartyContentType]
+         * of the same local [Channel] (used strictly for backward-compatible matching when
+         * a room transitions between `wp_live_tv_*` and `wp_vod_*` for the exact same content).
+         */
+        fun alternateContentIdFor(
+            channel: Channel,
+            primaryType: WatchPartyContentType
+        ): String {
+            val alternateType = if (primaryType == WatchPartyContentType.VOD) {
+                WatchPartyContentType.LIVE_TV
+            } else {
+                WatchPartyContentType.VOD
+            }
+            val safeTitle = channel.name.trim().take(120)
+            val safeTvgId = channel.tvgId?.trim()?.take(96).orEmpty()
+            val normalized = normalizeTitle(safeTitle)
+            return buildDeterministicContentId(
+                contentType = alternateType,
+                tvgId = safeTvgId,
+                normalizedTitle = normalized
+            )
+        }
+
+        /**
+         * Validates whether two descriptors/identities sharing a cross-type contentId hash
+         * genuinely represent the same item without equating unrelated items that happen to
+         * share a title.
+         */
+        fun areCrossTypeMetadataCompatible(
+            incomingTvgId: String,
+            incomingCategoryHint: String,
+            localTvgId: String,
+            localCategoryHint: String
+        ): Boolean {
+            val cleanIncomingTvg = incomingTvgId.trim()
+            val cleanLocalTvg = localTvgId.trim()
+            if (cleanIncomingTvg.isNotEmpty() || cleanLocalTvg.isNotEmpty()) {
+                if (!cleanIncomingTvg.equals(cleanLocalTvg, ignoreCase = true)) {
+                    return false
+                }
+            }
+            val cleanIncomingCat = normalizeTurkishForMatch(incomingCategoryHint.trim())
+            val cleanLocalCat = normalizeTurkishForMatch(localCategoryHint.trim())
+            if (cleanIncomingCat.isNotEmpty() && cleanLocalCat.isNotEmpty()) {
+                if (cleanIncomingCat != cleanLocalCat) {
+                    return false
+                }
+            }
+            return true
         }
 
         /**
@@ -489,7 +600,13 @@ data class WatchPartyPlayerTelemetry(
     val activeContentId: String = "",
     val isReady: Boolean = true,
     val isTimelineReady: Boolean = true,
-    val isBuffering: Boolean = false
+    val isBuffering: Boolean = false,
+    val isSeekable: Boolean = !isLive,
+    val mediaGeneration: Long = 0L,
+    val activeChannelKey: String = "",
+    val alternateContentId: String = "",
+    val activeTvgId: String = "",
+    val activeCategoryHint: String = ""
 )
 
 sealed class WatchPartyError(

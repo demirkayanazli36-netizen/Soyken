@@ -39,7 +39,11 @@ data class WatchPartyUiState(
     val syncUncertain: Boolean = false,
     val isSendingMessage: Boolean = false,
     val resyncTriggerCount: Long = 0L,
-    val pendingDeepLinkRoomCode: String? = null
+    val pendingDeepLinkRoomCode: String? = null,
+    val unreadMessageCount: Int = 0,
+    val isChatPanelOpen: Boolean = false,
+    val danmakuQueue: List<WatchPartyDanmakuItem> = emptyList(),
+    val chatPreferences: WatchPartyChatPreferences = WatchPartyChatPreferences()
 ) {
     val isInRoom: Boolean
         get() = !activeRoomId.isNullOrBlank()
@@ -80,15 +84,21 @@ class WatchPartySessionController(
     private val logWarn: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
     private val logError: (String, Throwable?) -> Unit = { msg, err -> runCatching { Log.e(TAG, msg, err) } },
     monotonicClockMs: (() -> Long)? = null,
-    commandRateLimiter: WatchPartyHostCommandRateLimiter = WatchPartyHostCommandRateLimiter()
+    commandRateLimiter: WatchPartyHostCommandRateLimiter = WatchPartyHostCommandRateLimiter(),
+    private val chatPreferencesStore: WatchPartyChatPreferencesStore? = null
 ) {
     private val _uiState = MutableStateFlow(
         WatchPartyUiState(
             currentUser = gateway.currentSignedInUser(),
-            isRealtimeConfigured = gateway.isRealtimeDatabaseConfigured()
+            isRealtimeConfigured = gateway.isRealtimeDatabaseConfigured(),
+            chatPreferences = chatPreferencesStore?.current() ?: WatchPartyChatPreferences()
         )
     )
     val uiState: StateFlow<WatchPartyUiState> = _uiState.asStateFlow()
+
+    private val chatTracker = WatchPartyChatTracker()
+    private var isDialogChatVisible: Boolean = false
+    private var isInPipMode: Boolean = false
 
     private val rtdbRoomJobs = mutableListOf<Job>()
     private val firestoreRoomJobs = mutableListOf<Job>()
@@ -226,6 +236,7 @@ class WatchPartySessionController(
                     }
                     hostCommandQueue.clear()
                     hostCommandQueue.bindRoom(response.roomId)
+                    chatTracker.bindRoom(roomId = response.roomId, currentUid = uid)
                     uncertainCommand = null
                     uncertainSeqBefore = 0L
                     isExitingRoom = false
@@ -253,6 +264,10 @@ class WatchPartySessionController(
                             syncUncertain = false,
                             activeRoomId = response.roomId,
                             room = initialRoom,
+                            messages = emptyList(),
+                            unreadMessageCount = 0,
+                            isChatPanelOpen = false,
+                            danmakuQueue = emptyList(),
                             lastAppliedCommandSequence = response.commandSequence,
                             notice = "Oda oluşturuldu: ${response.roomCode}"
                         )
@@ -283,6 +298,7 @@ class WatchPartySessionController(
                     }
                     hostCommandQueue.clear()
                     hostCommandQueue.bindRoom(response.roomId)
+                    chatTracker.bindRoom(roomId = response.roomId, currentUid = uid)
                     uncertainCommand = null
                     uncertainSeqBefore = 0L
                     isExitingRoom = false
@@ -309,6 +325,10 @@ class WatchPartySessionController(
                             syncUncertain = false,
                             activeRoomId = response.roomId,
                             room = joinedRoom,
+                            messages = emptyList(),
+                            unreadMessageCount = 0,
+                            isChatPanelOpen = false,
+                            danmakuQueue = emptyList(),
                             lastAppliedCommandSequence = 0L,
                             pendingDeepLinkRoomCode = null,
                             notice = "Odaya katıldınız: ${response.roomCode}"
@@ -729,8 +749,82 @@ class WatchPartySessionController(
         _uiState.update { it.copy(notice = null) }
     }
 
+    fun setChatPanelOpen(isOpen: Boolean) {
+        val state = _uiState.value
+        val nextOpen = isOpen && state.isInRoom && !isInPipMode
+        if (nextOpen) {
+            chatTracker.markAllReadAndClearDanmaku()
+        }
+        _uiState.update { current ->
+            current.copy(
+                isChatPanelOpen = nextOpen,
+                unreadMessageCount = if (nextOpen) 0 else current.unreadMessageCount,
+                danmakuQueue = if (nextOpen) emptyList() else current.danmakuQueue
+            )
+        }
+    }
+
+    fun setDialogChatVisible(isVisible: Boolean) {
+        val effectiveVisible = isVisible && _uiState.value.isInRoom
+        isDialogChatVisible = effectiveVisible
+        if (effectiveVisible) {
+            chatTracker.markAllReadAndClearDanmaku()
+            _uiState.update { current ->
+                current.copy(
+                    unreadMessageCount = 0,
+                    danmakuQueue = emptyList()
+                )
+            }
+        }
+    }
+
+    fun setInPipMode(inPip: Boolean) {
+        isInPipMode = inPip
+        if (inPip) {
+            chatTracker.clearDanmakuQueue()
+            _uiState.update { current ->
+                current.copy(
+                    isChatPanelOpen = false,
+                    danmakuQueue = emptyList()
+                )
+            }
+        }
+    }
+
+    fun consumeDanmakuItems(itemIds: Set<String>) {
+        if (itemIds.isEmpty()) return
+        val remaining = chatTracker.consumeDanmaku(itemIds)
+        _uiState.update { current ->
+            current.copy(danmakuQueue = remaining)
+        }
+    }
+
+    fun updateChatPreferences(transform: (WatchPartyChatPreferences) -> WatchPartyChatPreferences) {
+        val updated = if (chatPreferencesStore != null) {
+            chatPreferencesStore.update(transform)
+        } else {
+            val raw = transform(_uiState.value.chatPreferences)
+            raw.copy(
+                opacity = raw.opacity.coerceIn(
+                    WatchPartyChatPreferences.MIN_OPACITY,
+                    WatchPartyChatPreferences.MAX_OPACITY
+                )
+            )
+        }
+        if (!updated.danmakuEnabled) {
+            chatTracker.clearDanmakuQueue()
+        }
+        _uiState.update { current ->
+            current.copy(
+                chatPreferences = updated,
+                danmakuQueue = if (!updated.danmakuEnabled) emptyList() else current.danmakuQueue
+            )
+        }
+    }
+
     fun dispose() {
         hostCommandQueue.clear()
+        chatTracker.reset()
         cancelAllRoomJobs()
     }
 
@@ -800,7 +894,26 @@ class WatchPartySessionController(
                     }
                 }
                 .collect { messages ->
-                    _uiState.update { it.copy(messages = messages) }
+                    val currentState = _uiState.value
+                    if (currentState.activeRoomId != roomId) return@collect
+                    val outcome = chatTracker.onMessagesSnapshot(
+                        roomId = roomId,
+                        hostUid = currentState.room?.hostId?.takeIf { it.isNotBlank() }
+                            ?: currentState.playbackState?.hostId,
+                        rawMessages = messages,
+                        currentUid = currentState.currentUser?.uid,
+                        isChatUiOpen = currentState.isChatPanelOpen || isDialogChatVisible,
+                        isDanmakuEnabled = currentState.chatPreferences.danmakuEnabled,
+                        isInPipMode = isInPipMode
+                    )
+                    _uiState.update { current ->
+                        if (current.activeRoomId != roomId) return@update current
+                        current.copy(
+                            messages = outcome.deduplicatedMessages,
+                            unreadMessageCount = outcome.unreadCount,
+                            danmakuQueue = outcome.danmakuQueue
+                        )
+                    }
                 }
         }
     }
@@ -964,6 +1077,8 @@ class WatchPartySessionController(
         error: WatchPartyError? = null
     ) {
         hostCommandQueue.clear()
+        chatTracker.reset()
+        isDialogChatVisible = false
         uncertainCommand = null
         uncertainSeqBefore = 0L
         cancelAllRoomJobs()
@@ -976,7 +1091,8 @@ class WatchPartySessionController(
                 isRealtimeConfigured = gateway.isRealtimeDatabaseConfigured(),
                 notice = notice,
                 error = error,
-                pendingDeepLinkRoomCode = current.pendingDeepLinkRoomCode
+                pendingDeepLinkRoomCode = current.pendingDeepLinkRoomCode,
+                chatPreferences = current.chatPreferences
             )
         }
     }
@@ -1017,17 +1133,20 @@ class WatchPartySessionController(
  */
 class WatchPartyViewModel(
     application: Application,
-    gateway: WatchPartyGateway
+    gateway: WatchPartyGateway,
+    chatPreferencesStore: WatchPartyChatPreferencesStore = WatchPartyChatPreferencesStore(application)
 ) : AndroidViewModel(application) {
 
     constructor(application: Application) : this(
         application = application,
-        gateway = WatchPartyRepository(application)
+        gateway = WatchPartyRepository(application),
+        chatPreferencesStore = WatchPartyChatPreferencesStore(application)
     )
 
     private val controller = WatchPartySessionController(
         gateway = gateway,
-        scope = viewModelScope
+        scope = viewModelScope,
+        chatPreferencesStore = chatPreferencesStore
     )
 
     val uiState: StateFlow<WatchPartyUiState> = controller.uiState
@@ -1116,6 +1235,17 @@ class WatchPartyViewModel(
     fun clearError() = controller.clearError()
 
     fun clearNotice() = controller.clearNotice()
+
+    fun setChatPanelOpen(isOpen: Boolean) = controller.setChatPanelOpen(isOpen)
+
+    fun setDialogChatVisible(isVisible: Boolean) = controller.setDialogChatVisible(isVisible)
+
+    fun setInPipMode(inPip: Boolean) = controller.setInPipMode(inPip)
+
+    fun consumeDanmakuItems(itemIds: Set<String>) = controller.consumeDanmakuItems(itemIds)
+
+    fun updateChatPreferences(transform: (WatchPartyChatPreferences) -> WatchPartyChatPreferences) =
+        controller.updateChatPreferences(transform)
 
     override fun onCleared() {
         controller.dispose()

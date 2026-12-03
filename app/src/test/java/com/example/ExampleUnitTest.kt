@@ -332,65 +332,31 @@ class ExampleUnitTest {
   }
 
   @Test
-  fun testCloudflareDnsConfigurationAndWireformatParsing() {
+  fun testMediaNetworkClientSystemDnsAndHostExtraction() {
+    com.example.data.network.MediaNetworkClient.resetToSystemDns()
     assertEquals(
-      "1dot1dot1dot1.cloudflare-dns.com",
-      com.example.data.network.CloudflareDns.CLOUDFLARE_DNS_HOST
-    )
-    assertEquals(
-      "https://1dot1dot1dot1.cloudflare-dns.com/dns-query",
-      com.example.data.network.CloudflareDns.CLOUDFLARE_DOH_URL
+      okhttp3.Dns.SYSTEM,
+      com.example.data.network.MediaNetworkClient.currentDnsResolver()
     )
     assertEquals(
       "iptv.panel.tv",
-      com.example.data.network.CloudflareDns.extractHostFromUrl("http://iptv.panel.tv:8080/get.php?username=u&password=p")
+      com.example.data.network.MediaNetworkClient.extractHostFromUrl("http://iptv.panel.tv:8080/get.php?username=u&password=p")
     )
-    assertTrue(com.example.data.network.CloudflareDns.isIpLiteral("79.76.50.223"))
-    assertFalse(com.example.data.network.CloudflareDns.isIpLiteral("1dot1dot1dot1.cloudflare-dns.com"))
-
-    // Build RFC 1035 wire query for "iptv.example.com" (A = 1)
-    val query = com.example.data.network.CloudflareDns.buildDnsWireQuery(
-      "iptv.example.com",
-      com.example.data.network.CloudflareDns.TYPE_A
+    assertEquals(
+      "[2001:db8::1]",
+      com.example.data.network.MediaNetworkClient.extractHostFromUrl("http://[2001:db8::1]:8080/live/stream.m3u8")
     )
-    assertTrue(query.size > 16)
+    assertTrue(com.example.data.network.MediaNetworkClient.isIpLiteral("79.76.50.223"))
+    assertTrue(com.example.data.network.MediaNetworkClient.isIpLiteral("2001:db8::1"))
+    assertFalse(com.example.data.network.MediaNetworkClient.isIpLiteral("iptv.panel.tv"))
 
-    // Construct a realistic RFC 1035 DNS wire response with 0xC00C compression pointer -> 104.21.15.88 (TTL 300s)
-    val responsePacket = java.io.ByteArrayOutputStream().apply {
-      // Header: ID=0x0000, Flags=0x8180 (QR=1, RD=1, RA=1, NOERROR), QDCOUNT=1, ANCOUNT=1
-      write(byteArrayOf(0x00, 0x00, 0x81.toByte(), 0x80.toByte(), 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00))
-      // Question section copied from query (from byte 12 onward)
-      write(query, 12, query.size - 12)
-      // Answer section: Name pointer 0xC00C, TYPE=A(1), CLASS=IN(1), TTL=300 (0x0000012C), RDLENGTH=4, RDATA=104.21.15.88
-      write(
-        byteArrayOf(
-          0xC0.toByte(), 0x0C,
-          0x00, 0x01,
-          0x00, 0x01,
-          0x00, 0x00, 0x01, 0x2C,
-          0x00, 0x04,
-          104, 21, 15, 88
-        )
-      )
-    }.toByteArray()
-
-    val parsedWire = com.example.data.network.CloudflareDns.parseDnsWireResponse("iptv.example.com", responsePacket)
-    assertEquals(0, parsedWire?.rcode)
-    assertEquals(1, parsedWire?.addresses?.size)
-    assertEquals("104.21.15.88", parsedWire?.addresses?.first()?.hostAddress)
-    assertEquals(300L, parsedWire?.minTtlSeconds)
-
-    // Verify DoH JSON fallback parser
-    val sampleDohJson = """{"Status":0,"TC":false,"RD":true,"RA":true,"Answer":[{"name":"iptv.example.com","type":5,"TTL":300,"data":"cdn.example.com."},{"name":"cdn.example.com","type":1,"TTL":180,"data":"172.67.188.42"}]}"""
-    val parsedJson = com.example.data.network.CloudflareDns.parseDohJsonResponse("iptv.example.com", sampleDohJson)
-    assertEquals(0, parsedJson?.rcode)
-    assertEquals(1, parsedJson?.addresses?.size)
-    assertEquals("172.67.188.42", parsedJson?.addresses?.first()?.hostAddress)
-    assertEquals(180L, parsedJson?.minTtlSeconds)
-
-    // Verify bootstrap resolution for 1dot1dot1dot1.cloudflare-dns.com never touches ISP DNS
-    val bootstrapIps = com.example.data.network.CloudflareDns.lookup("1dot1dot1dot1.cloudflare-dns.com")
-    assertTrue(bootstrapIps.any { it.hostAddress == "1.1.1.1" })
+    val client = com.example.data.network.MediaNetworkClient.createHttpClient()
+    assertTrue(client.followRedirects)
+    assertTrue(client.followSslRedirects)
+    assertEquals(
+      com.example.data.network.MediaNetworkClient.mediaDns,
+      client.dns
+    )
   }
 
   @Test

@@ -8,6 +8,7 @@ import androidx.media3.datasource.HttpDataSource
 import com.example.data.parser.M3uParser
 import com.example.data.parser.StreamFormatKind
 import java.net.ConnectException
+import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
@@ -245,6 +246,15 @@ object StreamDiagnostics {
         return false
     }
 
+    fun hasNoRouteToHostCause(throwable: Throwable?): Boolean {
+        var cur = throwable
+        while (cur != null) {
+            if (cur is NoRouteToHostException) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
     fun hasTimeoutCause(throwable: Throwable?): Boolean {
         var cur = throwable
         while (cur != null) {
@@ -330,6 +340,8 @@ object StreamDiagnostics {
                         "Yayın akışı sunucuda bulunamadı (HTTP $httpStatus). Kanal geçici olarak çevrimdışı veya yayın adresi değişmiş olabilir."
                     429 ->
                         "Çok fazla bağlantı isteği (HTTP 429). Lütfen birkaç saniye bekleyip yeniden deneyin."
+                    451 ->
+                        "Bu içeriğe yasal/bölgesel kısıtlama nedeniyle erişilemiyor (HTTP 451)."
                     in 500..599 ->
                         "Yayın sunucusunda sunucu hatası oluştu (HTTP $httpStatus). Sunucu şu anda yanıt veremiyor."
                     else ->

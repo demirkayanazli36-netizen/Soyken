@@ -91,6 +91,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -98,6 +99,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -107,12 +109,14 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import com.example.billing.PremiumFeature
+import com.example.data.category.SmartCategoryFilter
 import com.example.data.parser.M3uParser
 import com.example.service.FirebaseAppCheckConfig
 import com.example.service.NotificationHelper
-import com.example.ui.components.CategoryChips
+import com.example.ui.components.CentralM3uStatusOverlay
 import com.example.ui.components.ChannelCard
 import com.example.ui.components.EmailDispatchOutcome
+import com.example.ui.components.FeatureRequestDialog
 import com.example.ui.components.ImportDialog
 import com.example.ui.components.IssueReportDialog
 import com.example.ui.components.PlaylistManagerSheet
@@ -120,14 +124,18 @@ import com.example.ui.components.PremiumPaywallDialog
 import com.example.ui.components.PrivacyPolicyDialog
 import com.example.ui.components.SUPPORT_REPORT_EMAIL
 import com.example.ui.components.ScheduleBottomSheet
+import com.example.ui.components.SmartCategoryPanel
+import com.example.ui.components.SmartCategorySelectorButton
 import com.example.ui.components.SoykenHeader
 import com.example.ui.components.VideoPlayer
+import com.example.ui.components.WatchPartyChatPanel
 import com.example.ui.components.WatchPartyDialog
 import com.example.ui.components.dispatchIssueReportEmail
 import com.example.ui.components.openPlayStoreUpdatePage
 import com.example.ui.theme.SoykenGold
 import com.example.ui.theme.SoykenPlayTheme
 import com.example.ui.theme.ThemeMode
+import com.example.ui.tv.isAndroidTvDevice
 import com.example.ui.viewmodel.MainViewModel
 import com.example.watchparty.WatchPartyExoPlayerBridge
 import com.example.watchparty.WatchPartyViewModel
@@ -180,7 +188,7 @@ class MainActivity : ComponentActivity() {
                         .distinctUntilChanged()
                         .collect { (hasChannel, playing, bgEnabled) ->
                             syncPipParams(hasChannel, playing, bgEnabled)
-                        }
+                    }
                 }
             }
         }
@@ -441,8 +449,8 @@ fun SoykenPlayApp(
     val channels by viewModel.filteredChannels.collectAsStateWithLifecycle()
     val searchSplit by viewModel.searchResultSplit.collectAsStateWithLifecycle()
     val playlistChannels by viewModel.currentPlaylistChannels.collectAsStateWithLifecycle()
-    val categories by viewModel.categories.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val smartCategoryState by viewModel.smartCategoryPanelState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val playingChannel by viewModel.playingChannel.collectAsStateWithLifecycle()
     val isFullscreen by viewModel.isFullscreen.collectAsStateWithLifecycle()
@@ -483,12 +491,15 @@ fun SoykenPlayApp(
     val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
     val userMessage by viewModel.userMessage.collectAsStateWithLifecycle()
     val activeReminderAlert by viewModel.activeReminderAlert.collectAsStateWithLifecycle()
+    val centralM3uUiState by viewModel.centralM3uUiState.collectAsStateWithLifecycle()
+    val isCentralM3uInstalled by viewModel.isCentralM3uInstalled.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
     val playlistSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scheduleSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var isPrivacyPolicyOpen by remember { mutableStateOf(false) }
     var isWatchPartyOpen by remember { mutableStateOf(false) }
+    var isFeatureRequestOpen by remember { mutableStateOf(false) }
     val watchPartyUiState = watchPartyViewModel?.uiState?.collectAsStateWithLifecycle()?.value
     val watchPartyScope = rememberCoroutineScope()
     val latestLocalChannels by rememberUpdatedState(playlistChannels.ifEmpty { channels })
@@ -520,6 +531,14 @@ fun SoykenPlayApp(
 
     LaunchedEffect(watchPartyViewModel, isPremium) {
         watchPartyViewModel?.syncVerifiedPremiumStatus(isPremium)
+    }
+
+    LaunchedEffect(watchPartyViewModel, isInPipMode) {
+        watchPartyViewModel?.setInPipMode(isInPipMode)
+    }
+
+    LaunchedEffect(watchPartyViewModel, isWatchPartyOpen, watchPartyUiState?.isInRoom) {
+        watchPartyViewModel?.setDialogChatVisible(isWatchPartyOpen && watchPartyUiState?.isInRoom == true)
     }
 
     LaunchedEffect(watchPartyBridge, watchPartyUiState?.activeRoomId) {
@@ -575,9 +594,22 @@ fun SoykenPlayApp(
         }
     }
 
-    // Back press hierarchy: Fullscreen -> Embedded -> Mini-Player (Premium) / Close Player
-    BackHandler(enabled = (isFullscreen || playingChannel != null) && !isInPipMode) {
+    val isTvDevice = remember(context) {
+        isAndroidTvDevice(context)
+    }
+    val categoryButtonFocusRequester = remember { FocusRequester() }
+    val isWatchPartyChatOpen = watchPartyUiState?.isChatPanelOpen == true &&
+        watchPartyUiState.isInRoom &&
+        !isInPipMode
+
+    // Back press hierarchy: Smart Category Panel -> Watch Party Chat Panel -> Fullscreen -> Embedded -> Mini-Player (Premium) / Close Player
+    BackHandler(enabled = (smartCategoryState.isOpen || isWatchPartyChatOpen || isFullscreen || playingChannel != null) && !isInPipMode) {
         when {
+            smartCategoryState.isOpen -> {
+                viewModel.closeCategoryPanel()
+                runCatching { categoryButtonFocusRequester.requestFocus() }
+            }
+            isWatchPartyChatOpen -> watchPartyViewModel?.setChatPanelOpen(false)
             isFullscreen -> viewModel.setFullscreen(false)
             playingChannel != null && !isMiniPlayer && isPremium -> viewModel.enterMiniPlayer()
             playingChannel != null -> viewModel.closePlayer()
@@ -645,10 +677,8 @@ fun SoykenPlayApp(
                             },
                             onOpenImport = { viewModel.openImportDialog() },
                             onOpenPlaylists = { viewModel.openPlaylistManager() },
-                            onSendTestNotification = {
-                                onEnsureNotificationPermission()
-                                viewModel.sendTestNotification()
-                            },
+                            isCentralM3uInstalled = isCentralM3uInstalled,
+                            onLoadCentralM3u = { viewModel.loadCentralM3uPlaylist() },
                             isNotificationsEnabled = isNotificationsEnabled,
                             onNotificationsEnabledChange = { enabled ->
                                 if (enabled) {
@@ -669,6 +699,7 @@ fun SoykenPlayApp(
                                     channel = playingChannel ?: channels.firstOrNull()
                                 )
                             },
+                            onOpenFeatureRequest = { isFeatureRequestOpen = true },
                             onOpenUpdateApp = {
                                 val opened = openPlayStoreUpdatePage(context)
                                 if (!opened) {
@@ -712,11 +743,12 @@ fun SoykenPlayApp(
                         )
                     }
 
-                    // Category Chips Row
-                    CategoryChips(
-                        categories = categories,
-                        selectedCategory = selectedCategory,
-                        onCategorySelect = { viewModel.setCategory(it) }
+                    // Soyken Smart Category Selector Button (replaces legacy horizontal chip bar)
+                    SmartCategorySelectorButton(
+                        state = smartCategoryState,
+                        onOpenPanel = { viewModel.openCategoryPanel() },
+                        onClearFilter = { viewModel.clearCategoryFilter() },
+                        focusRequester = categoryButtonFocusRequester
                     )
 
                     // Quick Similar Suggestions & Flexible Search Info when searching
@@ -747,14 +779,20 @@ fun SoykenPlayApp(
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
 
-                        if (selectedCategory != "Tümü" && !searchSplit.crossCategoryFallbackUsed) {
+                        if (smartCategoryState.isFilterActive && !searchSplit.crossCategoryFallbackUsed) {
+                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "Filtre: $selectedCategory",
+                                text = "Filtre: ${smartCategoryState.selectedDisplayLabel}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = SoykenGold
+                                color = SoykenGold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
                         }
                     }
@@ -780,8 +818,10 @@ fun SoykenPlayApp(
                     } else if (channels.isEmpty()) {
                         EmptyChannelsView(
                             isSearch = searchQuery.isNotBlank(),
-                            isFavorites = selectedCategory == "⭐ Favoriler",
+                            isFavorites = selectedCategory == SmartCategoryFilter.FAVORITES_ID,
+                            isRecentlyWatched = selectedCategory == SmartCategoryFilter.RECENTLY_WATCHED_ID,
                             onClearSearch = { viewModel.setSearchQuery("") },
+                            onClearCategoryFilter = { viewModel.clearCategoryFilter() },
                             onOpenImport = { viewModel.openImportDialog() },
                             modifier = Modifier
                                 .fillMaxSize()
@@ -926,7 +966,11 @@ fun SoykenPlayApp(
                     onClose = { viewModel.closePlayer() },
                     onNextChannel = { viewModel.nextChannel() },
                     onPreviousChannel = { viewModel.previousChannel() },
-                    initialPositionMs = viewModel.getInitialPositionMs(channel),
+                    initialPositionMs = if (watchPartyBridge?.isGuestInActiveRoom() == true) {
+                        0L
+                    } else {
+                        viewModel.getInitialPositionMs(channel)
+                    },
                     onSaveProgress = { pos, dur, isLive ->
                         viewModel.savePlaybackProgress(channel, pos, dur, isLive)
                     },
@@ -951,9 +995,60 @@ fun SoykenPlayApp(
                     isPremium = isPremium,
                     onOpenPremium = { feature -> viewModel.openPremiumDialog(feature) },
                     watchPartyBridge = watchPartyBridge,
+                    watchPartyActiveRoomId = watchPartyUiState?.activeRoomId,
+                    watchPartyUnreadCount = watchPartyUiState?.unreadMessageCount ?: 0,
+                    isWatchPartyChatOpen = isWatchPartyChatOpen,
+                    watchPartyChatPreferences = watchPartyUiState?.chatPreferences
+                        ?: com.example.watchparty.WatchPartyChatPreferences(),
+                    watchPartyDanmakuQueue = watchPartyUiState?.danmakuQueue.orEmpty(),
+                    onConsumeWatchPartyDanmaku = { ids ->
+                        watchPartyViewModel?.consumeDanmakuItems(ids)
+                    },
+                    onToggleWatchPartyChat = {
+                        val nextOpen = !(watchPartyUiState?.isChatPanelOpen == true)
+                        watchPartyViewModel?.setChatPanelOpen(nextOpen)
+                    },
                     modifier = playerPlacementModifier
                 )
             }
+
+            // Watch Party In-Player Chat Panel (Landscape side panel / Portrait Bottom Sheet)
+            // Mounted independently above the persistent VideoPlayer so opening/closing NEVER
+            // recreates ExoPlayer, reloads playback, or dispatches any playback command.
+            if (watchPartyViewModel != null && watchPartyUiState != null && playingChannel != null) {
+                WatchPartyChatPanel(
+                    isOpen = isWatchPartyChatOpen,
+                    isInPipMode = isInPipMode,
+                    isTvDevice = isTvDevice,
+                    state = watchPartyUiState,
+                    onDismiss = { watchPartyViewModel.setChatPanelOpen(false) },
+                    onSendMessage = { text, onResult ->
+                        watchPartyViewModel.sendChatMessage(text, onResult)
+                    },
+                    onUpdatePreferences = { transform ->
+                        watchPartyViewModel.updateChatPreferences(transform)
+                    },
+                    onClearError = { watchPartyViewModel.clearError() }
+                )
+            }
+
+            // Soyken Smart Category Adaptive Panel (Portrait ModalBottomSheet / TV & Landscape Left Drawer)
+            // Mounted independently above VideoPlayer so opening, searching, sorting, or selecting
+            // categories NEVER interrupts playback or triggers network/Watch Party commands.
+            SmartCategoryPanel(
+                state = smartCategoryState,
+                isTvDevice = isTvDevice,
+                isInPipMode = isInPipMode,
+                onDismiss = { viewModel.closeCategoryPanel() },
+                onSearchQueryChange = { viewModel.setCategorySearchQuery(it) },
+                onSelectCategory = { viewModel.selectSmartCategory(it) },
+                onTogglePin = { viewModel.togglePinCategory(it) },
+                onClearRecents = { viewModel.clearRecentCategories() },
+                onSelectSort = { viewModel.setCategorySortOption(it) },
+                onReturnFocusToTrigger = {
+                    runCatching { categoryButtonFocusRequester.requestFocus() }
+                }
+            )
 
             // Heads-Up Reminder Notification Banner (always visible at scheduled HH:mm)
             AnimatedVisibility(
@@ -1057,6 +1152,17 @@ fun SoykenPlayApp(
                     }
                 }
             }
+
+            // Non-blocking status overlay for one-tap "Güncel M3U Listesini Yükle"
+            if (!isInPipMode) {
+                CentralM3uStatusOverlay(
+                    state = centralM3uUiState,
+                    onDismiss = { viewModel.dismissCentralM3uStatus() },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                )
+            }
         }
 
         // Saat & Dakika Hatırlatıcı Bottom Sheet
@@ -1112,6 +1218,15 @@ fun SoykenPlayApp(
                             )
                         }
                     }
+                }
+            )
+
+            // Feature Request & Suggestion Dialog (İstek & Öneri -> polazmaison@gmail.com)
+            FeatureRequestDialog(
+                isOpen = isFeatureRequestOpen,
+                onDismiss = { isFeatureRequestOpen = false },
+                onEmailClientOpened = { feedback ->
+                    viewModel.showUserFeedback(feedback)
                 }
             )
         }
@@ -1178,14 +1293,22 @@ fun SoykenPlayApp(
                     viewModel.openPremiumDialog(feature)
                 },
                 onCreateRoom = { channel ->
-                    val initialTelemetry = watchPartyBridge?.captureHostInitialTelemetry(channel)
-                    watchPartyViewModel.createRoom(
-                        channel = channel,
-                        initialPositionMs = initialTelemetry?.positionMs ?: 0L,
-                        isPlaying = initialTelemetry?.isPlaying ?: true,
-                        liveOffsetMs = if (initialTelemetry?.isLive == true) initialTelemetry.liveOffsetMs else 0L,
-                        playbackSpeed = initialTelemetry?.playbackSpeed ?: 1.0f
-                    )
+                    val createParams = watchPartyBridge?.resolveHostCreateRoomParams(channel)
+                    if (createParams != null) {
+                        watchPartyViewModel.createRoom(
+                            content = createParams.descriptor,
+                            initialPositionMs = createParams.telemetry.positionMs,
+                            isPlaying = createParams.telemetry.isPlaying,
+                            liveOffsetMs = if (createParams.descriptor.contentType == com.example.watchparty.WatchPartyContentType.LIVE_TV) {
+                                createParams.telemetry.liveOffsetMs
+                            } else {
+                                0L
+                            },
+                            playbackSpeed = createParams.telemetry.playbackSpeed
+                        )
+                    } else {
+                        watchPartyViewModel.createRoom(channel = channel)
+                    }
                 },
                 onJoinRoom = { codeOrLink ->
                     watchPartyViewModel.joinRoom(codeOrLink)
@@ -1208,6 +1331,9 @@ fun SoykenPlayApp(
                 onSendMessage = { text, onResult ->
                     watchPartyViewModel.sendChatMessage(text, onResult)
                 },
+                onUpdateChatPreferences = { transform ->
+                    watchPartyViewModel.updateChatPreferences(transform)
+                },
                 onConsumePendingDeepLinkCode = { watchPartyViewModel.consumePendingDeepLinkCode() },
                 onClearError = { watchPartyViewModel.clearError() },
                 onClearNotice = { watchPartyViewModel.clearNotice() }
@@ -1228,7 +1354,9 @@ fun SoykenPlayApp(
 fun EmptyChannelsView(
     isSearch: Boolean,
     isFavorites: Boolean,
+    isRecentlyWatched: Boolean = false,
     onClearSearch: () -> Unit,
+    onClearCategoryFilter: () -> Unit = {},
     onOpenImport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1262,6 +1390,7 @@ fun EmptyChannelsView(
                 text = when {
                     isSearch -> "Eşleşen Kanal Bulunamadı"
                     isFavorites -> "Henüz Favori Kanal Eklenmedi"
+                    isRecentlyWatched -> "Henüz İzlenen İçerik Yok"
                     else -> "Oynatma Listesinde Kanal Yok"
                 },
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
@@ -1275,6 +1404,7 @@ fun EmptyChannelsView(
                 text = when {
                     isSearch -> "Arama kriterlerinizi değiştirip tekrar deneyin."
                     isFavorites -> "Kanalların yanındaki yıldız simgesine dokunarak favorilerinize ekleyebilirsiniz."
+                    isRecentlyWatched -> "İzlediğiniz canlı kanallar ve filmler burada hızlı erişim için listelenir."
                     else -> "HLS (M3U8) yayın bağlantısı girerek veya cihazınızdan .m3u8 / .m3u dosyası yükleyerek başlayın."
                 },
                 style = MaterialTheme.typography.bodyMedium,
@@ -1294,6 +1424,17 @@ fun EmptyChannelsView(
                     shape = RoundedCornerShape(10.dp)
                 ) {
                     Text("Aramayı Temizle", fontWeight = FontWeight.Bold)
+                }
+            } else if (isFavorites || isRecentlyWatched) {
+                Button(
+                    onClick = onClearCategoryFilter,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = SoykenGold,
+                        contentColor = Color.Black
+                    ),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Tüm İçeriklere Dön", fontWeight = FontWeight.Bold)
                 }
             } else {
                 Button(

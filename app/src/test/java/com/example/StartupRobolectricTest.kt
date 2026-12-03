@@ -4,11 +4,12 @@ import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.Channel
-import com.example.data.network.CloudflareDns
-import com.example.data.network.CloudflareOkHttpDataSource
+import com.example.data.network.MediaNetworkClient
+import com.example.data.network.MediaOkHttpDataSource
 import com.example.ui.components.StreamProbe
 import com.example.ui.components.VideoQualityPreset
 import com.example.ui.viewmodel.MainViewModel
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -24,7 +25,7 @@ import org.robolectric.annotation.Config
 class StartupRobolectricTest {
 
     @Test
-    fun applicationAndCloudflareDnsInitializeCleanlyOnAndroidRuntime() {
+    fun applicationAndMediaNetworkClientInitializeCleanlyOnAndroidRuntime() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         assertEquals("Soyken Play", context.getString(R.string.app_name))
 
@@ -32,10 +33,10 @@ class StartupRobolectricTest {
         val imageLoader = app.newImageLoader()
         assertNotNull(imageLoader)
 
-        val client = CloudflareDns.createHttpClient()
+        val client = MediaNetworkClient.createHttpClient()
         assertNotNull(client)
 
-        val dataSource = CloudflareOkHttpDataSource.Factory().createDataSource()
+        val dataSource = MediaOkHttpDataSource.Factory().createDataSource()
         assertNotNull(dataSource)
 
         assertEquals(
@@ -47,32 +48,52 @@ class StartupRobolectricTest {
     @Test
     fun viewModelPersistsVideoQualityAndManagesMiniPlayerAndPipStates() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        app.getSharedPreferences("soyken_play_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        val prefs = app.getSharedPreferences("soyken_play_prefs", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
 
+        // 1. Safe defaults when Premium entitlement is not loaded / Free tier
         val vm = MainViewModel(app)
+        assertFalse(vm.isPremium.value)
         assertEquals(VideoQualityPreset.AUTO, vm.videoQualityPreset.value)
-        assertTrue(vm.isBackgroundPlayEnabled.value)
+        assertFalse(vm.isBackgroundPlayEnabled.value)
+        assertFalse(vm.effectiveBackgroundPlayEnabled.value)
         assertFalse(vm.isMiniPlayer.value)
         assertFalse(vm.isInPipMode.value)
 
-        // Persist 720p preset and background play setting
+        // Free tier allows 720p quality persistence, blocks 4K UHD with Premium paywall
         vm.setVideoQualityPreset(VideoQualityPreset.HD_720P)
         assertEquals(VideoQualityPreset.HD_720P, vm.videoQualityPreset.value)
+        vm.setVideoQualityPreset(VideoQualityPreset.UHD_4K)
+        assertEquals(VideoQualityPreset.HD_720P, vm.videoQualityPreset.value)
+        assertTrue(vm.isPremiumDialogOpen.value)
+        assertEquals(com.example.billing.PremiumFeature.ULTRA_HD_4K, vm.premiumHighlightFeature.value)
+        vm.closePremiumDialog()
 
-        vm.setBackgroundPlayEnabled(false)
+        // Free tier attempting to enable Background Mini Play / PiP opens Premium paywall
+        vm.setBackgroundPlayEnabled(true)
         assertFalse(vm.isBackgroundPlayEnabled.value)
+        assertFalse(vm.effectiveBackgroundPlayEnabled.value)
+        assertTrue(vm.isPremiumDialogOpen.value)
+        assertEquals(com.example.billing.PremiumFeature.BACKGROUND_MINI_PIP, vm.premiumHighlightFeature.value)
+        vm.closePremiumDialog()
 
-        // Verify persistence across new MainViewModel instance
+        // Even if SharedPreferences has a persisted true flag from a prior Premium session,
+        // effectiveBackgroundPlayEnabled MUST remain false while Premium is unloaded/unverified.
+        prefs.edit().putBoolean("background_mini_play_enabled", true).commit()
         val vmRestored = MainViewModel(app)
         assertEquals(VideoQualityPreset.HD_720P, vmRestored.videoQualityPreset.value)
-        assertFalse(vmRestored.isBackgroundPlayEnabled.value)
-
-        vmRestored.setBackgroundPlayEnabled(true)
         assertTrue(vmRestored.isBackgroundPlayEnabled.value)
+        assertFalse(vmRestored.effectiveBackgroundPlayEnabled.value)
 
-        // Mini-player requires an active playing channel
-        vmRestored.enterMiniPlayer()
-        assertFalse(vmRestored.isMiniPlayer.value)
+        // Disabling persisted flag succeeds cleanly and persists across restarts
+        vmRestored.setBackgroundPlayEnabled(false)
+        assertFalse(vmRestored.isBackgroundPlayEnabled.value)
+        val vmAfterDisable = MainViewModel(app)
+        assertFalse(vmAfterDisable.isBackgroundPlayEnabled.value)
+
+        // Mini-player requires an active playing channel AND Premium
+        vmAfterDisable.enterMiniPlayer()
+        assertFalse(vmAfterDisable.isMiniPlayer.value)
 
         val testChannel = Channel(
             id = 101L,
@@ -82,39 +103,53 @@ class StartupRobolectricTest {
             category = "Ulusal",
             channelNumber = 1
         )
-        vmRestored.playChannel(testChannel)
-        assertEquals(testChannel.id, vmRestored.playingChannel.value?.id)
+        vmAfterDisable.playChannel(testChannel)
+        assertEquals(testChannel.id, vmAfterDisable.playingChannel.value?.id)
 
-        // Fullscreen -> MiniPlayer mutual exclusivity
-        vmRestored.setFullscreen(true)
-        assertTrue(vmRestored.isFullscreen.value)
-        assertFalse(vmRestored.isMiniPlayer.value)
+        // Free tier entering mini-player triggers Premium paywall and does not activate mini-player
+        vmAfterDisable.enterMiniPlayer()
+        assertFalse(vmAfterDisable.isMiniPlayer.value)
+        assertTrue(vmAfterDisable.isPremiumDialogOpen.value)
+        assertEquals(com.example.billing.PremiumFeature.BACKGROUND_MINI_PIP, vmAfterDisable.premiumHighlightFeature.value)
+        vmAfterDisable.closePremiumDialog()
 
-        vmRestored.enterMiniPlayer()
-        assertTrue(vmRestored.isMiniPlayer.value)
-        assertFalse(vmRestored.isFullscreen.value)
-
-        vmRestored.toggleFullscreen()
-        assertTrue(vmRestored.isFullscreen.value)
-        assertFalse(vmRestored.isMiniPlayer.value)
+        // Fullscreen toggle works cleanly for all tiers
+        vmAfterDisable.setFullscreen(true)
+        assertTrue(vmAfterDisable.isFullscreen.value)
+        vmAfterDisable.toggleFullscreen()
+        assertFalse(vmAfterDisable.isFullscreen.value)
 
         // PiP mode & remote signals
-        vmRestored.setInPipMode(true)
-        assertTrue(vmRestored.isInPipMode.value)
-        val initialPauseSig = vmRestored.pipPlayPauseSignal.value
-        vmRestored.triggerPipPlayPause()
-        assertEquals(initialPauseSig + 1, vmRestored.pipPlayPauseSignal.value)
+        vmAfterDisable.setInPipMode(true)
+        assertTrue(vmAfterDisable.isInPipMode.value)
+        val initialPauseSig = vmAfterDisable.pipPlayPauseSignal.value
+        vmAfterDisable.triggerPipPlayPause()
+        assertEquals(initialPauseSig + 1, vmAfterDisable.pipPlayPauseSignal.value)
 
-        val initialDismissSig = vmRestored.pipDismissSignal.value
-        vmRestored.notifyPipDismissed()
-        assertEquals(initialDismissSig + 1, vmRestored.pipDismissSignal.value)
+        val initialDismissSig = vmAfterDisable.pipDismissSignal.value
+        vmAfterDisable.notifyPipDismissed()
+        assertEquals(initialDismissSig + 1, vmAfterDisable.pipDismissSignal.value)
 
         // Closing player resets mini-player and fullscreen
-        vmRestored.enterMiniPlayer()
-        vmRestored.closePlayer()
-        assertNull(vmRestored.playingChannel.value)
-        assertFalse(vmRestored.isMiniPlayer.value)
-        assertFalse(vmRestored.isFullscreen.value)
+        vmAfterDisable.setFullscreen(true)
+        vmAfterDisable.closePlayer()
+        assertNull(vmAfterDisable.playingChannel.value)
+        assertFalse(vmAfterDisable.isMiniPlayer.value)
+        assertFalse(vmAfterDisable.isFullscreen.value)
+
+        // Verified Premium vs Expired Premium policy validation
+        val now = System.currentTimeMillis()
+        val activePremium = com.example.billing.PremiumStatus(
+            isActive = true,
+            subscriptionState = "ACTIVE",
+            basePlanId = com.example.billing.SubscriptionConfig.BASE_PLAN_MONTHLY,
+            expiryTimeMillis = now + 86_400_000L
+        )
+        val expiredPremium = activePremium.copy(expiryTimeMillis = now - 60_000L)
+        assertTrue(activePremium.isEffectivelyPremium(now))
+        assertFalse(expiredPremium.isEffectivelyPremium(now))
+        assertTrue(com.example.billing.PremiumGatePolicy.isQualityHeightAllowedForTier(true, 2160))
+        assertFalse(com.example.billing.PremiumGatePolicy.isQualityHeightAllowedForTier(false, 2160))
     }
 
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -288,8 +323,8 @@ class StartupRobolectricTest {
         val restoredVm = MainViewModel(app)
         assertFalse(restoredVm.isNotificationsEnabled.value)
 
-        // Sending a test notification re-enables notifications automatically
-        restoredVm.sendTestNotification()
+        // Re-enabling notification setting persists cleanly across ViewModel restarts
+        restoredVm.setNotificationsEnabled(true)
         assertTrue(restoredVm.isNotificationsEnabled.value)
         assertTrue(com.example.service.NotificationHelper.areNotificationsEnabledInPrefs(app))
     }
@@ -307,26 +342,57 @@ class StartupRobolectricTest {
     @Test
     fun turboStreamSettingPersistsAndSmartCacheFactoryInitializes() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        app.getSharedPreferences("soyken_play_prefs", Context.MODE_PRIVATE).edit().clear().commit()
+        val prefs = app.getSharedPreferences("soyken_play_prefs", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
 
+        // 1. Safe default when Premium status is unloaded / Free user
         val vm = MainViewModel(app)
-        assertTrue(vm.isTurboStreamEnabled.value)
-
-        vm.setTurboStreamEnabled(false)
+        assertFalse(vm.isPremium.value)
         assertFalse(vm.isTurboStreamEnabled.value)
+        assertFalse(vm.effectiveTurboStreamEnabled.value)
 
+        // 2. Free user attempting to enable Turbo triggers Premium paywall without enabling Turbo
+        vm.setTurboStreamEnabled(true)
+        assertFalse(vm.isTurboStreamEnabled.value)
+        assertFalse(vm.effectiveTurboStreamEnabled.value)
+        assertTrue(vm.isPremiumDialogOpen.value)
+        assertEquals(com.example.billing.PremiumFeature.TURBO_CACHE, vm.premiumHighlightFeature.value)
+        vm.closePremiumDialog()
+
+        // 3. Even if persisted pref is true (e.g., cached from prior Premium session before entitlement loads
+        // or after subscription expiry), effectiveTurboStreamEnabled stays false while isPremium is false.
+        prefs.edit().putBoolean("turbo_stream_enabled", true).commit()
         val restoredVm = MainViewModel(app)
-        assertFalse(restoredVm.isTurboStreamEnabled.value)
-
-        restoredVm.setTurboStreamEnabled(true)
         assertTrue(restoredVm.isTurboStreamEnabled.value)
+        assertFalse(restoredVm.effectiveTurboStreamEnabled.value)
 
-        val smartFactory = com.example.data.network.StreamAccelerator.createSmartCacheDataSourceFactory(
+        // 4. Disabling Turbo persists false across ViewModel restarts
+        restoredVm.setTurboStreamEnabled(false)
+        assertFalse(restoredVm.isTurboStreamEnabled.value)
+        val afterDisableVm = MainViewModel(app)
+        assertFalse(afterDisableVm.isTurboStreamEnabled.value)
+
+        // 5. SmartCache DataSource factory initializes cleanly for both Free (false) and verified Premium (true)
+        val standardFactory = com.example.data.network.StreamAccelerator.createSmartCacheDataSourceFactory(
             context = app,
-            upstreamFactory = CloudflareOkHttpDataSource.Factory(),
-            isTurboEnabled = { restoredVm.isTurboStreamEnabled.value }
+            upstreamFactory = MediaOkHttpDataSource.Factory(),
+            isTurboEnabled = { afterDisableVm.effectiveTurboStreamEnabled.value }
         )
-        assertNotNull(smartFactory.createDataSource())
+        assertNotNull(standardFactory.createDataSource())
+
+        val premiumVerifiedStatus = com.example.billing.PremiumStatus(
+            isActive = true,
+            subscriptionState = "ACTIVE",
+            basePlanId = com.example.billing.SubscriptionConfig.BASE_PLAN_YEARLY,
+            expiryTimeMillis = System.currentTimeMillis() + 86_400_000L
+        )
+        assertTrue(premiumVerifiedStatus.isEffectivelyPremium())
+        val turboFactory = com.example.data.network.StreamAccelerator.createSmartCacheDataSourceFactory(
+            context = app,
+            upstreamFactory = MediaOkHttpDataSource.Factory(),
+            isTurboEnabled = { premiumVerifiedStatus.isEffectivelyPremium() }
+        )
+        assertNotNull(turboFactory.createDataSource())
     }
 
     @Test
@@ -395,8 +461,10 @@ class StartupRobolectricTest {
         }
         assertEquals(1, shadowNotificationManager.allNotifications.size)
 
-        // Verify duplicate receiver invocation is ignored once precision scheduler already fired
-        kotlinx.coroutines.runBlocking {
+        // Verify duplicate receiver invocation is ignored once precision scheduler already fired.
+        // Dispatch off the Robolectric main thread while idling MainLooper so withContext(Dispatchers.Main)
+        // inside fireReminderFromReceiver cannot deadlock the paused MainLooper.
+        val rxJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
             com.example.service.ReminderScheduler.fireReminderFromReceiver(
                 context = app,
                 reminderId = dueReminder.programId,
@@ -406,6 +474,13 @@ class StartupRobolectricTest {
                 notificationId = dueReminder.programId.hashCode()
             )
         }
+        val rxDeadline = System.currentTimeMillis() + 3_000L
+        while (!rxJob.isCompleted && System.currentTimeMillis() < rxDeadline) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            Thread.sleep(20)
+        }
+        assertTrue(rxJob.isCompleted)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
         assertEquals(1, shadowNotificationManager.allNotifications.size)
     }
 }

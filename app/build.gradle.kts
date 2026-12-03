@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.soykenplay.txvqen"
     minSdk = 24
     targetSdk = 36
-    versionCode = 35
-    versionName = "35.0"
+    versionCode = 40
+    versionName = "40.0"
 
     buildConfigField(
       "String",
@@ -123,6 +123,7 @@ dependencies {
   // implementation(libs.androidx.navigation.compose)
   implementation(libs.androidx.room.ktx)
   implementation(libs.androidx.room.runtime)
+  implementation(libs.androidx.work.runtime.ktx)
   implementation(libs.coil.compose)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.ui)

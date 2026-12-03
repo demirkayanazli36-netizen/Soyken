@@ -9,13 +9,17 @@ import com.example.data.model.Playlist
 import com.example.data.model.ProgramReminder
 import com.example.data.parser.DemoPlaylists
 import com.example.data.parser.M3uParser
-import com.example.data.network.CloudflareDns
+import com.example.data.network.MediaNetworkClient
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import com.example.billing.PremiumGatePolicy
 import java.io.InputStream
+
+class FreePlaylistLimitExceededException :
+    IllegalStateException("Ücretsiz planda en fazla 1 oynatma listesi eklenebilir.")
 
 class IptvRepository(context: Context) {
 
@@ -27,13 +31,17 @@ class IptvRepository(context: Context) {
     private val playbackProgressDao = db.playbackProgressDao()
 
     private val httpClient by lazy {
-        CloudflareDns.createHttpClient(
+        MediaNetworkClient.createHttpClient(
             connectTimeoutMs = 8_000L,
             readTimeoutMs = 25_000L
         )
     }
 
     fun getAllPlaylists(): Flow<List<Playlist>> = playlistDao.getAllPlaylists()
+
+    suspend fun getAllPlaylistsSync(): List<Playlist> = withContext(Dispatchers.IO) {
+        playlistDao.getAllPlaylistsSync()
+    }
 
     fun getActivePlaylist(): Flow<Playlist?> = playlistDao.getActivePlaylist()
 
@@ -81,8 +89,15 @@ class IptvRepository(context: Context) {
         }
     }
 
-    suspend fun importFromUrl(name: String, url: String): Result<Playlist> = withContext(Dispatchers.IO) {
+    suspend fun importFromUrl(
+        name: String,
+        url: String,
+        isPremium: Boolean = true
+    ): Result<Playlist> = withContext(Dispatchers.IO) {
         try {
+            if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, playlistDao.getAllPlaylistsSync())) {
+                return@withContext Result.failure(FreePlaylistLimitExceededException())
+            }
             val sanitizedRaw = M3uParser.sanitizeUrlPart(url)
             val normalizedUrl = M3uParser.toHlsPlaylistUrl(sanitizedRaw)
             val httpFallbackRaw = if (sanitizedRaw.startsWith("https://", ignoreCase = true)) {
@@ -111,11 +126,7 @@ class IptvRepository(context: Context) {
             var lastHttpCode = 0
             var lastException: Exception? = null
 
-            // Connect to 1dot1dot1dot1.cloudflare-dns.com first before accessing M3U URLs
-            CloudflareDns.ensureConnectedForUrl(sanitizedRaw)
-
             outer@ for (candidateUrl in candidateUrls) {
-                CloudflareDns.ensureConnectedForUrl(candidateUrl)
                 val schemeIdx = candidateUrl.indexOf("://")
                 val origin = if (schemeIdx != -1) {
                     val pathIdx = candidateUrl.indexOf('/', schemeIdx + 3)
@@ -170,20 +181,10 @@ class IptvRepository(context: Context) {
                     )
                 )
 
-            val playlistId = playlistDao.insertPlaylist(
-                Playlist(
-                    name = name.ifBlank { "HLS (M3U8) Listesi" },
-                    sourceUrl = resolvedSourceUrl,
-                    isLocalFile = false,
-                    channelCount = 0,
-                    isActive = false
-                )
-            )
-
-            val channels = if (M3uParser.isDirectHlsManifest(resolvedBody)) {
+            val parsedChannels = if (M3uParser.isDirectHlsManifest(resolvedBody)) {
                 listOf(
                     Channel(
-                        playlistId = playlistId,
+                        playlistId = 0L,
                         name = name.ifBlank { "Canlı HLS Yayını" },
                         streamUrl = resolvedSourceUrl,
                         logoUrl = null,
@@ -192,110 +193,146 @@ class IptvRepository(context: Context) {
                     )
                 )
             } else {
-                M3uParser.parseString(resolvedBody, playlistId)
+                M3uParser.parseString(resolvedBody, 0L)
             }
 
-            if (channels.isEmpty()) {
-                playlistDao.deletePlaylist(Playlist(id = playlistId, name = name))
+            if (parsedChannels.isEmpty()) {
                 return@withContext Result.failure(Exception("M3U8/M3U bağlantısında geçerli kanal bulunamadı"))
             }
 
-            insertChannelsChunked(channels)
-            val updated = Playlist(
-                id = playlistId,
-                name = name.ifBlank { "HLS (M3U8) Listesi" },
-                sourceUrl = resolvedSourceUrl,
-                isLocalFile = false,
-                channelCount = channels.size,
-                isActive = true
-            )
-            playlistDao.clearActivePlaylists()
-            playlistDao.updatePlaylist(updated)
-
-            Result.success(updated)
-        } catch (e: Exception) {
-            Result.failure(e)
-        }
-    }
-
-    suspend fun importFromInputStream(name: String, inputStream: InputStream): Result<Playlist> =
-        withContext(Dispatchers.IO) {
-            try {
-                val playlistId = playlistDao.insertPlaylist(
-                    Playlist(
-                        name = name.ifBlank { "Yüklenen HLS Listesi" },
-                        sourceUrl = null,
-                        isLocalFile = true,
-                        channelCount = 0,
-                        isActive = false
-                    )
-                )
-
-                val channels = M3uParser.parse(inputStream, playlistId)
-                if (channels.isEmpty()) {
-                    playlistDao.deletePlaylist(Playlist(id = playlistId, name = name))
-                    return@withContext Result.failure(Exception("Dosyada geçerli kanal bulunamadı"))
+            val resolvedName = name.ifBlank { "HLS (M3U8) Listesi" }
+            val saved = db.withTransaction {
+                if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, playlistDao.getAllPlaylistsSync())) {
+                    throw FreePlaylistLimitExceededException()
                 }
-
-                insertChannelsChunked(channels)
-                val updated = Playlist(
-                    id = playlistId,
-                    name = name.ifBlank { "Yüklenen HLS Listesi" },
-                    sourceUrl = null,
-                    isLocalFile = true,
-                    channelCount = channels.size,
-                    isActive = true
-                )
-                playlistDao.clearActivePlaylists()
-                playlistDao.updatePlaylist(updated)
-
-                Result.success(updated)
-            } catch (e: Exception) {
-                Result.failure(e)
-            }
-        }
-
-    suspend fun importFromString(name: String, content: String): Result<Playlist> =
-        withContext(Dispatchers.IO) {
-            try {
                 val playlistId = playlistDao.insertPlaylist(
                     Playlist(
-                        name = name.ifBlank { "Özel HLS Listesi" },
-                        sourceUrl = null,
+                        name = resolvedName,
+                        sourceUrl = resolvedSourceUrl,
                         isLocalFile = false,
                         channelCount = 0,
                         isActive = false
                     )
                 )
-
-                val trimmedContent = content.trim()
-                val channels = if (trimmedContent.startsWith("http://", ignoreCase = true) ||
-                    trimmedContent.startsWith("https://", ignoreCase = true)
-                ) {
-                    val parsed = M3uParser.parseString(trimmedContent, playlistId)
-                    parsed
-                } else {
-                    M3uParser.parseString(trimmedContent, playlistId)
-                }
-
-                if (channels.isEmpty()) {
-                    playlistDao.deletePlaylist(Playlist(id = playlistId, name = name))
-                    return@withContext Result.failure(Exception("M3U8/M3U içeriğinde geçerli kanal bulunamadı"))
-                }
-
-                insertChannelsChunked(channels)
+                val boundChannels = parsedChannels.map { it.copy(id = 0L, playlistId = playlistId) }
+                insertChannelsChunked(boundChannels)
                 val updated = Playlist(
                     id = playlistId,
-                    name = name.ifBlank { "Özel HLS Listesi" },
-                    sourceUrl = null,
+                    name = resolvedName,
+                    sourceUrl = resolvedSourceUrl,
                     isLocalFile = false,
-                    channelCount = channels.size,
+                    channelCount = boundChannels.size,
                     isActive = true
                 )
                 playlistDao.clearActivePlaylists()
                 playlistDao.updatePlaylist(updated)
+                updated
+            }
 
-                Result.success(updated)
+            Result.success(saved)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun importFromInputStream(
+        name: String,
+        inputStream: InputStream,
+        isPremium: Boolean = true
+    ): Result<Playlist> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, playlistDao.getAllPlaylistsSync())) {
+                    return@withContext Result.failure(FreePlaylistLimitExceededException())
+                }
+
+                val parsedChannels = M3uParser.parse(inputStream, 0L)
+                if (parsedChannels.isEmpty()) {
+                    return@withContext Result.failure(Exception("Dosyada geçerli kanal bulunamadı"))
+                }
+
+                val resolvedName = name.ifBlank { "Yüklenen HLS Listesi" }
+                val saved = db.withTransaction {
+                    if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, playlistDao.getAllPlaylistsSync())) {
+                        throw FreePlaylistLimitExceededException()
+                    }
+                    val playlistId = playlistDao.insertPlaylist(
+                        Playlist(
+                            name = resolvedName,
+                            sourceUrl = null,
+                            isLocalFile = true,
+                            channelCount = 0,
+                            isActive = false
+                        )
+                    )
+                    val boundChannels = parsedChannels.map { it.copy(id = 0L, playlistId = playlistId) }
+                    insertChannelsChunked(boundChannels)
+                    val updated = Playlist(
+                        id = playlistId,
+                        name = resolvedName,
+                        sourceUrl = null,
+                        isLocalFile = true,
+                        channelCount = boundChannels.size,
+                        isActive = true
+                    )
+                    playlistDao.clearActivePlaylists()
+                    playlistDao.updatePlaylist(updated)
+                    updated
+                }
+
+                Result.success(saved)
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+
+    suspend fun importFromString(
+        name: String,
+        content: String,
+        isPremium: Boolean = true
+    ): Result<Playlist> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, playlistDao.getAllPlaylistsSync())) {
+                    return@withContext Result.failure(FreePlaylistLimitExceededException())
+                }
+
+                val trimmedContent = content.trim()
+                val parsedChannels = M3uParser.parseString(trimmedContent, 0L)
+                if (parsedChannels.isEmpty()) {
+                    return@withContext Result.failure(Exception("M3U8/M3U içeriğinde geçerli kanal bulunamadı"))
+                }
+
+                val resolvedName = name.ifBlank { "Özel HLS Listesi" }
+                val saved = db.withTransaction {
+                    if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, playlistDao.getAllPlaylistsSync())) {
+                        throw FreePlaylistLimitExceededException()
+                    }
+                    val playlistId = playlistDao.insertPlaylist(
+                        Playlist(
+                            name = resolvedName,
+                            sourceUrl = null,
+                            isLocalFile = false,
+                            channelCount = 0,
+                            isActive = false
+                        )
+                    )
+                    val boundChannels = parsedChannels.map { it.copy(id = 0L, playlistId = playlistId) }
+                    insertChannelsChunked(boundChannels)
+                    val updated = Playlist(
+                        id = playlistId,
+                        name = resolvedName,
+                        sourceUrl = null,
+                        isLocalFile = false,
+                        channelCount = boundChannels.size,
+                        isActive = true
+                    )
+                    playlistDao.clearActivePlaylists()
+                    playlistDao.updatePlaylist(updated)
+                    updated
+                }
+
+                Result.success(saved)
             } catch (e: Exception) {
                 Result.failure(e)
             }
@@ -455,6 +492,121 @@ class IptvRepository(context: Context) {
     suspend fun deleteExpiredReminders(cutoffMillis: Long) = withContext(Dispatchers.IO) {
         reminderDao.deleteLegacyProgramReminders()
         reminderDao.deleteExpiredReminders(cutoffMillis)
+    }
+
+    suspend fun findCentralM3uPlaylistSync(storedPlaylistId: Long = -1L): Playlist? =
+        withContext(Dispatchers.IO) {
+            val all = playlistDao.getAllPlaylistsSync()
+            all.firstOrNull { it.sourceUrl == com.example.data.centralm3u.CentralM3uConfig.PERMANENT_SOURCE_ID }
+                ?: if (storedPlaylistId > 0L) {
+                    all.firstOrNull {
+                        it.id == storedPlaylistId &&
+                            it.name == com.example.data.centralm3u.CentralM3uConfig.PLAYLIST_DISPLAY_NAME
+                    }
+                } else {
+                    null
+                }
+        }
+
+    suspend fun upsertCentralM3uPlaylistAtomically(
+        parsedChannels: List<Channel>,
+        storedPlaylistId: Long,
+        activatePlaylist: Boolean,
+        allowCreate: Boolean = true,
+        isPremium: Boolean = true
+    ): Playlist? = withContext(Dispatchers.IO) {
+        require(parsedChannels.isNotEmpty()) { "Central M3U channel list must not be empty" }
+        db.withTransaction {
+            val allPlaylists = playlistDao.getAllPlaylistsSync()
+            val existing = allPlaylists.firstOrNull {
+                it.sourceUrl == com.example.data.centralm3u.CentralM3uConfig.PERMANENT_SOURCE_ID
+            } ?: if (storedPlaylistId > 0L) {
+                allPlaylists.firstOrNull {
+                    it.id == storedPlaylistId &&
+                        it.name == com.example.data.centralm3u.CentralM3uConfig.PLAYLIST_DISPLAY_NAME
+                }
+            } else {
+                null
+            }
+
+            if (existing != null) {
+                // Existing central playlist update is ALWAYS free and never counts as adding a new playlist
+                val oldChannels = channelDao.getChannelsForPlaylistSync(existing.id)
+                val mergedChannels = com.example.data.centralm3u.CentralM3uValidatorAndMerger
+                    .mergePreservingFavorites(
+                        existingChannels = oldChannels,
+                        incomingChannels = parsedChannels,
+                        playlistId = existing.id
+                    )
+
+                channelDao.deleteChannelsByPlaylist(existing.id)
+                insertChannelsChunked(mergedChannels)
+
+                // Keep existing channel reminders pointing at the refreshed channel rows
+                val newChannels = channelDao.getChannelsForPlaylistSync(existing.id)
+                val idRemap = com.example.data.centralm3u.CentralM3uValidatorAndMerger
+                    .buildStableChannelIdRemap(oldChannels, newChannels)
+                if (idRemap.isNotEmpty()) {
+                    val existingReminders = reminderDao.getAllRemindersSync()
+                    for (reminder in existingReminders) {
+                        val remappedId = idRemap[reminder.channelId] ?: continue
+                        reminderDao.insertReminder(reminder.copy(channelId = remappedId))
+                    }
+                }
+
+                val shouldBeActive = if (activatePlaylist) true else existing.isActive
+                if (activatePlaylist) {
+                    playlistDao.clearActivePlaylists()
+                }
+                val updated = existing.copy(
+                    name = com.example.data.centralm3u.CentralM3uConfig.PLAYLIST_DISPLAY_NAME,
+                    sourceUrl = com.example.data.centralm3u.CentralM3uConfig.PERMANENT_SOURCE_ID,
+                    isLocalFile = false,
+                    channelCount = mergedChannels.size,
+                    isActive = shouldBeActive
+                )
+                playlistDao.updatePlaylist(updated)
+                updated
+            } else {
+                // Background auto-update MUST NEVER recreate a deleted central playlist
+                if (!allowCreate) {
+                    return@withTransaction null
+                }
+                // Transactional Option B guard: prevents concurrent personal + central imports
+                // from ever exceeding the Free 1-playlist limit.
+                if (!PremiumGatePolicy.canAddAnotherUserPlaylist(isPremium, allPlaylists)) {
+                    throw FreePlaylistLimitExceededException()
+                }
+
+                val newId = playlistDao.insertPlaylist(
+                    Playlist(
+                        name = com.example.data.centralm3u.CentralM3uConfig.PLAYLIST_DISPLAY_NAME,
+                        sourceUrl = com.example.data.centralm3u.CentralM3uConfig.PERMANENT_SOURCE_ID,
+                        isLocalFile = false,
+                        channelCount = 0,
+                        isActive = false
+                    )
+                )
+                val normalizedChannels = parsedChannels.mapIndexed { index, ch ->
+                    ch.copy(id = 0L, playlistId = newId, channelNumber = index + 1)
+                }
+                insertChannelsChunked(normalizedChannels)
+
+                if (activatePlaylist) {
+                    playlistDao.clearActivePlaylists()
+                }
+                val created = Playlist(
+                    id = newId,
+                    name = com.example.data.centralm3u.CentralM3uConfig.PLAYLIST_DISPLAY_NAME,
+                    sourceUrl = com.example.data.centralm3u.CentralM3uConfig.PERMANENT_SOURCE_ID,
+                    isLocalFile = false,
+                    channelCount = normalizedChannels.size,
+                    isActive = activatePlaylist
+                )
+                playlistDao.updatePlaylist(created)
+                created
+            }
+        }
     }
 
     companion object {

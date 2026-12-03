@@ -66,6 +66,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -102,6 +103,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -132,14 +134,21 @@ import androidx.media3.extractor.ts.TsExtractor
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.example.billing.PremiumFeature
 import com.example.data.model.Channel
-import com.example.data.network.CloudflareDns
-import com.example.data.network.CloudflareOkHttpDataSource
+import com.example.data.network.MediaNetworkClient
+import com.example.data.network.MediaOkHttpDataSource
 import com.example.data.network.StallCapStage
 import com.example.data.network.StreamAccelerator
 import com.example.data.network.StreamDiagnostics
 import com.example.data.network.StreamFailureCategory
+import com.example.data.network.smartconnect.SmartConnectErrorClass
+import com.example.data.network.smartconnect.SmartConnectRecoveryDecision
+import com.example.data.network.smartconnect.SmartDnsResolver
+import com.example.data.network.smartconnect.SmartNetworkMonitor
 import com.example.data.parser.DemoPlaylists
+import com.example.watchparty.WatchPartyChatPreferences
 import com.example.watchparty.WatchPartyContentDescriptor
+import com.example.watchparty.WatchPartyContentType
+import com.example.watchparty.WatchPartyDanmakuItem
 import com.example.watchparty.WatchPartyExoPlayerBridge
 import com.example.watchparty.WatchPartyPlaybackAction
 import com.example.watchparty.WatchPartyPlayerTarget
@@ -154,6 +163,7 @@ import java.net.CookieManager
 import java.net.CookiePolicy
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private const val UA_IPTV_SMARTERS = "IPTVSmartersPlayer"
 private const val UA_TIVIMATE = "TiviMate/4.7.0 (Linux; Android 13)"
@@ -636,6 +646,13 @@ fun VideoPlayer(
     isPremium: Boolean = false,
     onOpenPremium: (PremiumFeature) -> Unit = {},
     watchPartyBridge: WatchPartyExoPlayerBridge? = null,
+    watchPartyActiveRoomId: String? = null,
+    watchPartyUnreadCount: Int = 0,
+    isWatchPartyChatOpen: Boolean = false,
+    watchPartyChatPreferences: WatchPartyChatPreferences = WatchPartyChatPreferences(),
+    watchPartyDanmakuQueue: List<WatchPartyDanmakuItem> = emptyList(),
+    onConsumeWatchPartyDanmaku: (Set<String>) -> Unit = {},
+    onToggleWatchPartyChat: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -654,6 +671,10 @@ fun VideoPlayer(
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             context.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     }
+    val isTvDevice = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+    }
+    val isWatchPartyActive = !watchPartyActiveRoomId.isNullOrBlank()
 
     // Ensure HTTP session cookies are retained across HLS redirects and TS segment requests
     remember {
@@ -731,10 +752,76 @@ fun VideoPlayer(
     var isVideoDisabledForBackground by remember { mutableStateOf(false) }
     var hasReachedReady by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
     val hasReachedReadyFlag = remember { AtomicBoolean(false) }
+    val mediaLoadGenerationRef = remember { AtomicLong(0L) }
+    val readyMediaGenerationRef = remember { AtomicLong(0L) }
+    val loadedChannelKeyRef = remember { AtomicReference("") }
+    val currentChannelKey = remember(channel.id, channel.name, channel.tvgId) {
+        if (channel.id > 0L) {
+            "ch:${channel.id}"
+        } else {
+            "meta:${channel.tvgId?.trim().orEmpty()}:${WatchPartyContentDescriptor.normalizeTitle(channel.name)}"
+        }
+    }
     val preferSoftwareDecoderAfterReclaim = remember {
         AtomicBoolean(CONTENDED_HW_CODEC_RECLAIMED.get())
     }
     val liveRedirectSession = remember { LiveRedirectSession() }
+    val smartConnectUiState by SmartDnsResolver.recoveryController.uiState.collectAsState()
+    var smartConnectSessionId by remember(channel.id, channel.streamUrl) {
+        mutableLongStateOf(SmartDnsResolver.recoveryController.startSession())
+    }
+    var smartConnectRetryNonce by remember(channel.id, channel.streamUrl) { mutableIntStateOf(0) }
+    var smartConnectPendingDelayMs by remember(channel.id, channel.streamUrl) { mutableLongStateOf(0L) }
+    var pendingPlaybackVerificationGen by remember(channel.id, channel.streamUrl) { mutableLongStateOf(0L) }
+    var verificationStartPosMs by remember(channel.id, channel.streamUrl) { mutableLongStateOf(-1L) }
+    var hasRenderedRealVideoFrame by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
+
+    DisposableEffect(channel.id, channel.streamUrl) {
+        onDispose {
+            SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
+            SmartDnsResolver.engine.cancelInFlightQueries()
+            SmartDnsResolver.engine.clearPinnedAttemptForSession(smartConnectSessionId)
+            MediaNetworkClient.cancelActiveMediaCallsAndEvictPools()
+            StreamProbe.cancelActiveProbes()
+        }
+    }
+
+    DisposableEffect(liveRedirectSession) {
+        val networkListener: (com.example.data.network.smartconnect.SmartNetworkSnapshot) -> Unit = {
+            // Clear stale CDN redirect cache on meaningful network epoch change
+            // without interrupting or restarting healthy ongoing playback.
+            liveRedirectSession.clearRedirectCache()
+        }
+        SmartNetworkMonitor.addEpochChangeListener(networkListener)
+        onDispose {
+            SmartNetworkMonitor.removeEpochChangeListener(networkListener)
+        }
+    }
+
+    LaunchedEffect(channel.id, channel.streamUrl, smartConnectRetryNonce) {
+        if (smartConnectRetryNonce > 0) {
+            val waitMs = smartConnectPendingDelayMs
+            if (waitMs > 0L) {
+                delay(waitMs)
+            }
+            val remaining = SmartDnsResolver.recoveryController.remainingBudgetMs()
+            if (SmartDnsResolver.recoveryController.isSessionActive(smartConnectSessionId) && !hasReachedReady) {
+                if (remaining > 500L) {
+                    hasError = false
+                    isBuffering = true
+                    lifecycleSessionKey++
+                } else {
+                    SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
+                    SmartDnsResolver.engine.cancelInFlightQueries()
+                    SmartDnsResolver.engine.clearPinnedAttemptForSession(smartConnectSessionId)
+                    isBuffering = false
+                    hasError = true
+                    errorTitle = "Bağlantı Zaman Aşımı"
+                    errorMessage = "Yayın sunucusu 45 saniyelik bağlantı süresi içinde yanıt vermedi."
+                }
+            }
+        }
+    }
     var didCapTo720p by remember(channel.id, channel.streamUrl) { mutableStateOf(false) }
     var stallCapStage by remember(channel.id, channel.streamUrl) { mutableStateOf(StallCapStage.NONE) }
     var stallRecoveryAttempt by remember(channel.id, channel.streamUrl) { mutableIntStateOf(0) }
@@ -774,7 +861,7 @@ fun VideoPlayer(
     fun isCandidateEligible(idx: Int): Boolean {
         val c = streamCandidates[idx]
         val origin = extractOrigin(c.url)
-        val host = CloudflareDns.extractHostFromUrl(c.url)?.lowercase()
+        val host = MediaNetworkClient.extractHostFromUrl(c.url)?.lowercase()
         return (host == null || host !in failedHosts) &&
             (origin == null || origin !in failedOrigins) &&
             (c.url to c.userAgent) !in failedUrlUserAgents &&
@@ -811,20 +898,45 @@ fun VideoPlayer(
             }
 
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                // NEVER auto-retry HTTP 429 inside Media3; surface immediately to SmartConnectRecoveryController
+                // so server-specified Retry-After duration is strictly respected.
+                if (SmartDnsResolver.recoveryController.isHttp429(loadErrorInfo.exception)) {
+                    return C.TIME_UNSET
+                }
+                // Hand off hard DNS/connect/route failures immediately to Smart Connect 2.0 DNS rotation
+                // instead of wasting Media3 retries against the same broken DNS/IP.
+                var cause: Throwable? = loadErrorInfo.exception
+                var depth = 0
+                while (cause != null && depth < 8) {
+                    if (cause is java.net.UnknownHostException ||
+                        cause is java.net.ConnectException ||
+                        cause is java.net.NoRouteToHostException
+                    ) {
+                        return C.TIME_UNSET
+                    }
+                    cause = cause.cause
+                    depth++
+                }
                 val baseDelay = super.getRetryDelayMsFor(loadErrorInfo)
                 if (baseDelay == C.TIME_UNSET) return C.TIME_UNSET
-                if (hasReachedReadyFlag.get() || liveRedirectSession.manifestOpenedSuccessfully) {
-                    return (loadErrorInfo.errorCount * 350L).coerceIn(300L, 1_500L)
+                val remainingBudget = SmartDnsResolver.recoveryController.remainingBudgetMs()
+                if (remainingBudget <= 500L) {
+                    return C.TIME_UNSET
                 }
-                return baseDelay
+                val chosenDelay = if (hasReachedReadyFlag.get() || liveRedirectSession.manifestOpenedSuccessfully) {
+                    (loadErrorInfo.errorCount * 350L).coerceIn(300L, 1_500L)
+                } else {
+                    baseDelay
+                }
+                return minOf(chosenDelay, (remainingBudget - 500L).coerceAtLeast(100L))
             }
         }
     }
 
     // Single shared DataSource & MediaSource factories + single persistent ExoPlayer instance
-    // Powered by CloudflareOkHttpDataSource -> CloudflareDns (1dot1dot1dot1.cloudflare-dns.com)
+    // Powered by MediaOkHttpDataSource -> MediaNetworkClient (Android system DNS by default)
     val httpDataSourceFactory = remember {
-        CloudflareOkHttpDataSource.Factory(
+        MediaOkHttpDataSource.Factory(
             connectTimeoutMs = 6_000L,
             readTimeoutMs = 15_000L
         ).apply {
@@ -839,6 +951,12 @@ fun VideoPlayer(
 
     val refreshingDataSourceFactory = remember(httpDataSourceFactory, liveRedirectSession) {
         LiveTokenRefreshDataSource.Factory(httpDataSourceFactory, liveRedirectSession)
+    }
+
+    DisposableEffect(channel.id, channel.streamUrl, httpDataSourceFactory) {
+        onDispose {
+            httpDataSourceFactory.cancelActiveCalls()
+        }
     }
 
     // Wraps VOD movie/series requests in a persistent 200 MB LRU SimpleCache on local storage
@@ -1186,6 +1304,10 @@ fun VideoPlayer(
     }
 
     fun persistCurrentState() {
+        // Never mutate local VOD resume history while synced as a Watch Party guest.
+        if (latestWatchPartyBridge?.isGuestInActiveRoom() == true) {
+            return
+        }
         if (hasReachedReady) {
             val seekable = exoPlayer.isCurrentMediaItemSeekable
             val rawDur = exoPlayer.duration
@@ -1215,7 +1337,8 @@ fun VideoPlayer(
         if (bridge != null && bridge.handleGuestControlAttempt()) {
             return
         }
-        val willPlay = !exoPlayer.isPlaying
+        // Use playWhenReady instead of isPlaying so pausing during STATE_BUFFERING works accurately.
+        val willPlay = !exoPlayer.playWhenReady
         if (willPlay) {
             shouldAutoPlay = true
             exoPlayer.play()
@@ -1229,43 +1352,128 @@ fun VideoPlayer(
         )
     }
 
+    fun navigateNextChannel() {
+        val bridge = latestWatchPartyBridge
+        if (bridge != null && bridge.handleGuestControlAttempt()) {
+            return
+        }
+        onNextChannel()
+    }
+
+    fun navigatePreviousChannel() {
+        val bridge = latestWatchPartyBridge
+        if (bridge != null && bridge.handleGuestControlAttempt()) {
+            return
+        }
+        onPreviousChannel()
+    }
+
     DisposableEffect(exoPlayer, channel.id, channel.streamUrl, watchPartyBridge) {
         val bridge = watchPartyBridge
         if (bridge == null) {
             onDispose { }
         } else {
-            val activeContentId = WatchPartyContentDescriptor.fromChannel(channel).contentId
+            val staticInferredType = WatchPartyContentDescriptor.inferContentType(channel)
+            val vodDescriptor = WatchPartyContentDescriptor.fromChannel(channel, WatchPartyContentType.VOD)
+            val liveDescriptor = WatchPartyContentDescriptor.fromChannel(channel, WatchPartyContentType.LIVE_TV)
             val target = object : WatchPartyPlayerTarget {
+                private fun isCurrentTimelineWindowDynamic(): Boolean {
+                    val timeline = exoPlayer.currentTimeline
+                    if (timeline.isEmpty) return false
+                    return runCatching {
+                        val window = Timeline.Window()
+                        val idx = exoPlayer.currentMediaItemIndex
+                        if (idx in 0 until timeline.windowCount) {
+                            timeline.getWindow(idx, window)
+                            window.isDynamic
+                        } else {
+                            false
+                        }
+                    }.getOrDefault(false)
+                }
+
                 override fun readTelemetry(): WatchPartyPlayerTelemetry {
-                    val liveBroadcast = isCurrentStreamLiveBroadcast()
-                    val seekable = exoPlayer.isCurrentMediaItemSeekable
+                    val pbState = exoPlayer.playbackState
+                    val isTimelineNonEmpty = !exoPlayer.currentTimeline.isEmpty
+                    val loadGen = mediaLoadGenerationRef.get()
+                    val readyGen = readyMediaGenerationRef.get()
+                    val loadedKey = loadedChannelKeyRef.get()
+                    val isCurrentMediaReady = hasReachedReady &&
+                        loadGen > 0L &&
+                        readyGen == loadGen &&
+                        loadedKey == currentChannelKey &&
+                        pbState == Player.STATE_READY &&
+                        isTimelineNonEmpty
+
                     val rawDur = exoPlayer.duration
-                    val validDur = if (rawDur > 0 && rawDur != C.TIME_UNSET) rawDur else 0L
-                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    val liveOffset = if (liveBroadcast) {
+                    val validDur = if (rawDur > 0L && rawDur != C.TIME_UNSET) rawDur else 0L
+                    val seekable = exoPlayer.isCurrentMediaItemSeekable
+                    val windowIsDynamic = if (isTimelineNonEmpty) isCurrentTimelineWindowDynamic() else false
+                    val exoReportsLive = exoPlayer.isCurrentMediaItemLive || windowIsDynamic
+
+                    // Verified ready ExoPlayer timeline takes precedence over static heuristics.
+                    // No 15-second minimum duration threshold: short VOD clips are also VOD.
+                    // Unready player falls back to static inference instead of forcing LIVE_TV.
+                    val isLiveForWatchParty = if (isCurrentMediaReady) {
+                        when {
+                            exoReportsLive -> true
+                            validDur > 0L && !(validDur < 180_000L && isExplicitLiveEndpointUrl(channel.streamUrl)) -> false
+                            else -> true
+                        }
+                    } else {
+                        staticInferredType == WatchPartyContentType.LIVE_TV
+                    }
+
+                    val effectiveType = if (isLiveForWatchParty) {
+                        WatchPartyContentType.LIVE_TV
+                    } else {
+                        WatchPartyContentType.VOD
+                    }
+                    val activeDesc = if (effectiveType == WatchPartyContentType.VOD) vodDescriptor else liveDescriptor
+                    val alternateDesc = if (effectiveType == WatchPartyContentType.VOD) liveDescriptor else vodDescriptor
+
+                    val pos = if (isCurrentMediaReady) {
+                        exoPlayer.currentPosition.coerceAtLeast(0L)
+                    } else {
+                        0L
+                    }
+                    val liveOffset = if (isCurrentMediaReady && isLiveForWatchParty) {
                         exoPlayer.currentLiveOffset.takeIf { it != C.TIME_UNSET && it >= 0L } ?: 0L
                     } else {
                         0L
                     }
-                    val dvrSupported = liveBroadcast && seekable && validDur > 0L
-                    val pbState = exoPlayer.playbackState
+                    val dvrSupported = isCurrentMediaReady && isLiveForWatchParty && seekable && validDur > 0L
+                    val effectiveDuration = if (isCurrentMediaReady) validDur else 0L
+
                     return WatchPartyPlayerTelemetry(
                         positionMs = pos,
-                        durationMs = if (liveBroadcast) 0L else validDur,
-                        isPlaying = exoPlayer.isPlaying || exoPlayer.playWhenReady,
-                        isLive = liveBroadcast,
+                        durationMs = if (isLiveForWatchParty && !dvrSupported) 0L else effectiveDuration,
+                        isPlaying = exoPlayer.isPlaying || (exoPlayer.playWhenReady && pbState != Player.STATE_ENDED),
+                        isLive = isLiveForWatchParty,
                         isDvrSupported = dvrSupported,
                         liveOffsetMs = liveOffset,
                         playbackSpeed = exoPlayer.playbackParameters.speed,
-                        activeContentId = activeContentId,
-                        isReady = pbState == Player.STATE_READY,
-                        isTimelineReady = !exoPlayer.currentTimeline.isEmpty,
-                        isBuffering = pbState == Player.STATE_BUFFERING
+                        activeContentId = activeDesc.contentId,
+                        isReady = isCurrentMediaReady,
+                        isTimelineReady = isCurrentMediaReady && isTimelineNonEmpty,
+                        isBuffering = pbState == Player.STATE_BUFFERING,
+                        isSeekable = seekable,
+                        mediaGeneration = if (isCurrentMediaReady) readyGen else 0L,
+                        activeChannelKey = loadedKey.ifBlank { currentChannelKey },
+                        alternateContentId = alternateDesc.contentId,
+                        activeTvgId = activeDesc.tvgId,
+                        activeCategoryHint = activeDesc.categoryHint
                     )
                 }
 
                 override fun isMediaReadyForSeek(): Boolean {
-                    return exoPlayer.playbackState == Player.STATE_READY &&
+                    val loadGen = mediaLoadGenerationRef.get()
+                    val readyGen = readyMediaGenerationRef.get()
+                    return hasReachedReady &&
+                        loadGen > 0L &&
+                        readyGen == loadGen &&
+                        loadedChannelKeyRef.get() == currentChannelKey &&
+                        exoPlayer.playbackState == Player.STATE_READY &&
                         !exoPlayer.currentTimeline.isEmpty
                 }
 
@@ -1282,11 +1490,15 @@ fun VideoPlayer(
                 override fun seekTo(positionMs: Long) {
                     val safePos = positionMs.coerceAtLeast(0L)
                     pendingResumeSeekMs = 0L
+                    showResumeBanner = false
                     exoPlayer.seekTo(safePos)
                     currentPositionMs = safePos
                 }
 
                 override fun seekToLiveEdge() {
+                    // CRITICAL GUARD: NEVER call seekToDefaultPosition() on VOD media (rewinds to 00:00!).
+                    val isRealLiveMedia = exoPlayer.isCurrentMediaItemLive || isCurrentTimelineWindowDynamic()
+                    if (!isRealLiveMedia) return
                     pendingResumeSeekMs = 0L
                     exoPlayer.seekToDefaultPosition()
                 }
@@ -1332,9 +1544,26 @@ fun VideoPlayer(
         if (!isRunningDeepProbe) return@LaunchedEffect
         loadingStatusText = "Yayın kaynağı taranıyor..."
         exoPlayer.stop()
-        val probeResult = StreamProbe.resolveFallbackStream(context, channel.streamUrl)
+        val remainingProbeBudgetMs = SmartDnsResolver.recoveryController.remainingBudgetMs()
+        val probeResult = if (remainingProbeBudgetMs <= 500L) {
+            SmartDnsResolver.engine.cancelInFlightQueries()
+            StreamProbe.cancelActiveProbes()
+            null
+        } else {
+            try {
+                kotlinx.coroutines.withTimeoutOrNull(remainingProbeBudgetMs) {
+                    StreamProbe.resolveFallbackStream(
+                        context = context,
+                        rawStreamUrl = channel.streamUrl,
+                        maxBudgetMs = remainingProbeBudgetMs
+                    )
+                }
+            } finally {
+                StreamProbe.cancelActiveProbes()
+            }
+        }
         isRunningDeepProbe = false
-        val resolved = probeResult.resolved
+        val resolved = probeResult?.resolved
         if (resolved != null) {
             hasError = false
             isBuffering = true
@@ -1347,8 +1576,11 @@ fun VideoPlayer(
                 isSyntheticFallback = false
             )
         } else {
-            val sslDiag = probeResult.sslDiagnosis
-            val statusCode = probeResult.confirmedHttpStatus ?: lastHttpStatusCode
+            SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
+            SmartDnsResolver.engine.cancelInFlightQueries()
+            StreamProbe.cancelActiveProbes()
+            val sslDiag = probeResult?.sslDiagnosis
+            val statusCode = probeResult?.confirmedHttpStatus ?: lastHttpStatusCode
             hasError = true
             isBuffering = false
             if (sslDiag != null) {
@@ -1386,12 +1618,22 @@ fun VideoPlayer(
     ) {
         if (isRunningDeepProbe) return@LaunchedEffect
 
+        // Bump monotonic mediaLoadGeneration BEFORE stopping/preparing so any stale READY event
+        // from the previous channel/media cannot consume a new Watch Party deferred sync decision.
+        mediaLoadGenerationRef.incrementAndGet()
+        readyMediaGenerationRef.set(0L)
+        loadedChannelKeyRef.set(currentChannelKey)
         hasReachedReady = false
         hasReachedReadyFlag.set(false)
         hasRenderedFirstFrame = false
+        hasRenderedRealVideoFrame = false
         isBuffering = true
         hasError = false
         inPlaceLiveRecoveries = 0
+        if (latestWatchPartyBridge?.isGuestInActiveRoom() == true) {
+            pendingResumeSeekMs = 0L
+            showResumeBanner = false
+        }
 
         applyVideoQualitySelection(
             preset = qualityPreset,
@@ -1422,11 +1664,6 @@ fun VideoPlayer(
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
 
-        // Non-blocking DNS pre-warm so exoPlayer.prepare() starts immediately with 0ms UI wait
-        if (overrideTestUri == null) {
-            CloudflareDns.preWarmUrlAsync(targetUri)
-        }
-
         if (!isVideoDisabledForBackground) {
             textureViewRef?.let { tv ->
                 exoPlayer.setVideoTextureView(tv)
@@ -1441,8 +1678,33 @@ fun VideoPlayer(
         }
 
         val mediaItem = buildMediaItem(targetUri, targetFormat)
-        exoPlayer.volume = if (pendingResumeSeekMs >= 3_000L) 0f else 1f
+        val isWatchPartyGuestLoad = latestWatchPartyBridge?.isGuestInActiveRoom() == true
+        exoPlayer.volume = if (!isWatchPartyGuestLoad && pendingResumeSeekMs >= 3_000L) 0f else 1f
         exoPlayer.playWhenReady = shouldAutoPlay
+
+        val activeHostForConnect = MediaNetworkClient.extractHostFromUrl(targetUri)
+        if (activeHostForConnect != null) {
+            // Bind media session BEFORE prepare() so initial DNS lookup and media connect share
+            // the exact same sc-N session ID and attribute provider telemetry to this session.
+            SmartDnsResolver.engine.bindMediaSession(activeHostForConnect, smartConnectSessionId)
+            // Once background DNS benchmarks have completed, evict any idle pre-benchmark SYSTEM
+            // sockets before initial connect so OkHttp genuinely dials via the fastest benchmarked provider.
+            if (failoverAttempts == 0 &&
+                smartConnectRetryNonce == 0 &&
+                SmartDnsResolver.engine.healthMonitor.hasReadyBenchmark(SmartNetworkMonitor.currentEpoch)
+            ) {
+                MediaNetworkClient.evictIdleConnections()
+            }
+        }
+        val pinnedForConnect = activeHostForConnect?.let { SmartDnsResolver.engine.getPinnedAttempt(it) }
+        SmartDnsResolver.recoveryController.onMediaConnectStarted(
+            sessionId = smartConnectSessionId,
+            providerId = pinnedForConnect?.providerId
+                ?: activeHostForConnect?.let { SmartDnsResolver.engine.getLastResolutionMeta(it)?.providerId },
+            attempt = pinnedForConnect?.attemptIndex ?: SmartDnsResolver.recoveryController.currentAttemptCount(),
+            totalCandidates = pinnedForConnect?.totalCandidates ?: 0,
+            host = activeHostForConnect
+        )
 
         when (targetFormat) {
             StreamFormatKind.HLS ->
@@ -1481,11 +1743,14 @@ fun VideoPlayer(
             if (hasHttp200 || hasBytes) {
                 extractOrigin(activeCandidate.url)?.let { liveHttpOrigins.add(it) }
             }
-            val effectiveWatchdogMs = if (hasHttp200 || hasBytes) {
+            val remainingSharedBudgetMs = SmartDnsResolver.recoveryController.remainingBudgetMs()
+            if (remainingSharedBudgetMs <= 0L) break
+            val rawWatchdogMs = if (hasHttp200 || hasBytes) {
                 maxOf(baseWatchdogTimeoutMs, 22_000L)
             } else {
                 baseWatchdogTimeoutMs
             }
+            val effectiveWatchdogMs = minOf(rawWatchdogMs, remainingSharedBudgetMs)
             if (elapsedMs >= effectiveWatchdogMs) break
             if (hasBytes && elapsedMs >= 2_000L) {
                 loadingStatusText = "Yayın tamponlanıyor..."
@@ -1510,12 +1775,91 @@ fun VideoPlayer(
                 contentType = liveRedirectSession.lastContentType
             )
             exoPlayer.volume = 1f
-            // Stop ExoPlayer BEFORE advancing so CloudflareOkHttpDataSource cancels the in-flight
+            // Stop ExoPlayer BEFORE advancing so MediaOkHttpDataSource cancels the in-flight
             // OkHttp Call immediately and releases strict 1-connection IPTV server slots.
             exoPlayer.stop()
 
             if (overrideTestUri == null && probedCandidate == null) {
                 val activeOrigin = extractOrigin(activeCandidate.url)
+                val activeHostForWatchdog = MediaNetworkClient.extractHostFromUrl(activeCandidate.url)
+                val hasHttpOrBytes = liveRedirectSession.httpOpenedSuccessfully.get() ||
+                    liveRedirectSession.manifestOpenedSuccessfully ||
+                    liveRedirectSession.hasReceivedBytes()
+
+                // Smart Connect 2.0 (Section 8): On network startup timeout (no HTTP 200 / no bytes),
+                // evaluate automatic DNS rotation for the SAME legal stream URL FIRST before jumping
+                // to alternative stream candidates ("Alternatif akış deneniyor...").
+                if (!hasHttpOrBytes && activeHostForWatchdog != null) {
+                    val watchdogNetwork = SmartNetworkMonitor.currentSnapshot
+                    val lastMeta = SmartDnsResolver.engine.getLastResolutionMeta(activeHostForWatchdog)
+                    val allowClassic = lastMeta?.hadTlsVerificationError != true &&
+                        lastMeta?.isPolicyOrAuthoritativeBlock != true
+                    val availableCandidates = if (!watchdogNetwork.shouldPreferSystemDns) {
+                        SmartDnsResolver.engine.totalEligibleCandidateCount(
+                            host = activeHostForWatchdog,
+                            snapshot = watchdogNetwork,
+                            allowClassicFallback = allowClassic
+                        )
+                    } else {
+                        null
+                    }
+                    SmartDnsResolver.recoveryController.onMediaConnectFailed(
+                        sessionId = smartConnectSessionId,
+                        providerId = lastMeta?.providerId,
+                        attempt = SmartDnsResolver.recoveryController.currentAttemptCount(),
+                        totalCandidates = availableCandidates ?: 0,
+                        host = activeHostForWatchdog,
+                        errorClass = SmartConnectErrorClass.PLAYBACK_START_TIMEOUT,
+                        durationMs = elapsedMs
+                    )
+                    val watchdogDecision = SmartDnsResolver.recoveryController.evaluateRecovery(
+                        sessionId = smartConnectSessionId,
+                        errorClass = SmartConnectErrorClass.PLAYBACK_START_TIMEOUT,
+                        networkSnapshot = watchdogNetwork,
+                        wasAuthoritativeNxDomain = lastMeta?.isPolicyOrAuthoritativeBlock == true,
+                        host = activeHostForWatchdog,
+                        availableDnsCandidates = availableCandidates
+                    )
+                    if (watchdogDecision.shouldRetry && watchdogDecision.allowDnsAlternative) {
+                        val plan = SmartDnsResolver.engine.prepareNextProviderForRecovery(
+                            host = activeHostForWatchdog,
+                            sessionId = smartConnectSessionId,
+                            failedProviderId = lastMeta?.providerId,
+                            failedAddresses = lastMeta?.addresses.orEmpty(),
+                            preferIpv4Fallback = watchdogDecision.preferIpv4Fallback,
+                            allowClassicFallback = allowClassic
+                        )
+                        if (!plan.exhausted && plan.nextProviderId != null) {
+                            val redirectHost = (liveRedirectSession.activeRedirectUri ?: liveRedirectSession.pinnedRedirectUri)?.host
+                                ?.takeIf { !it.equals(activeHostForWatchdog, ignoreCase = true) }
+                            if (redirectHost != null) {
+                                SmartDnsResolver.engine.cache.invalidateHostRecord(redirectHost)
+                                SmartDnsResolver.engine.cache.invalidateHostProfile(redirectHost)
+                            }
+                            httpDataSourceFactory.rotateConnectionAttempt(
+                                remainingBudgetMs = SmartDnsResolver.recoveryController.remainingBudgetMs()
+                            )
+                            liveRedirectSession.clearRedirectCache()
+                            SmartDnsResolver.recoveryController.onProviderRotated(
+                                sessionId = smartConnectSessionId,
+                                fromProvider = plan.previousProviderId,
+                                toProvider = plan.nextProviderId,
+                                attempt = plan.attemptIndex,
+                                totalCandidates = plan.totalCandidates,
+                                host = activeHostForWatchdog,
+                                reason = SmartConnectErrorClass.PLAYBACK_START_TIMEOUT.name
+                            )
+                            hasReachedReady = false
+                            hasReachedReadyFlag.set(false)
+                            hasError = false
+                            isBuffering = true
+                            smartConnectPendingDelayMs = watchdogDecision.delayMs
+                            smartConnectRetryNonce++
+                            return@LaunchedEffect
+                        }
+                    }
+                }
+
                 failedUrlFormats.add(activeCandidate.url to activeCandidate.formatKind)
 
                 if (activeOrigin != null &&
@@ -1530,7 +1874,9 @@ fun VideoPlayer(
                     }
                 }
 
+                val remainingBudget = SmartDnsResolver.recoveryController.remainingBudgetMs()
                 val withinBudget = failoverAttempts < MAX_FAILOVER_ATTEMPTS &&
+                    remainingBudget > 1_000L &&
                     (System.currentTimeMillis() - loadAttemptStartMs) < MAX_TOTAL_STARTUP_MS
                 val nextIdx = if (withinBudget) {
                     pickNextCandidateIndex(candidateIndex, activeOrigin)
@@ -1539,13 +1885,21 @@ fun VideoPlayer(
                 }
 
                 if (nextIdx != null) {
+                    SmartDnsResolver.engine.clearPinnedAttemptForSession(smartConnectSessionId)
+                    httpDataSourceFactory.rotateConnectionAttempt(remainingBudgetMs = remainingBudget)
                     failoverAttempts++
                     // Brief TCP FIN settle window so 1-connection IPTV panels free the previous slot
                     delay(200)
                     candidateIndex = nextIdx
                     return@LaunchedEffect
                 }
-                if (!didRunDeepProbe && failedHosts.isEmpty() && lastHttpStatusCode != 429) {
+                val activeHostForProbe = MediaNetworkClient.extractHostFromUrl(activeCandidate.url)
+                if (!didRunDeepProbe &&
+                    failedHosts.isEmpty() &&
+                    lastHttpStatusCode != 429 &&
+                    SmartDnsResolver.recoveryController.remainingRateLimitWaitMs(activeHostForProbe) <= 0L &&
+                    remainingBudget >= 3_000L
+                ) {
                     didRunDeepProbe = true
                     pendingFinalErrorTitle = "Bağlantı Zaman Aşımı"
                     pendingFinalErrorMessage =
@@ -1554,6 +1908,9 @@ fun VideoPlayer(
                     return@LaunchedEffect
                 }
             }
+            SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
+            SmartDnsResolver.engine.cancelInFlightQueries()
+            StreamProbe.cancelActiveProbes()
             isBuffering = false
             hasError = true
             isSslErrorState = false
@@ -1689,8 +2046,49 @@ fun VideoPlayer(
 
             override fun onRenderedFirstFrame() {
                 hasRenderedFirstFrame = true
+                hasRenderedRealVideoFrame = true
                 isBuffering = false
                 hasError = false
+                val activeLoadGen = mediaLoadGenerationRef.get()
+                val hasRealMediaPayload = overrideTestUri != null ||
+                    liveRedirectSession.hasReceivedBytes() ||
+                    liveRedirectSession.httpOpenedSuccessfully.get() ||
+                    liveRedirectSession.manifestOpenedSuccessfully
+                if (pendingPlaybackVerificationGen > 0L &&
+                    pendingPlaybackVerificationGen == activeLoadGen &&
+                    loadedChannelKeyRef.get() == currentChannelKey
+                ) {
+                    val working = probedCandidate
+                        ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }
+                    val verifiedHost = MediaNetworkClient.extractHostFromUrl(working.url)
+                    val verifiedProvider = verifiedHost?.let { SmartDnsResolver.engine.getLastResolutionMeta(it)?.providerId }
+                    val verified = SmartDnsResolver.recoveryController.tryVerifyPlayback(
+                        sessionId = smartConnectSessionId,
+                        providerId = verifiedProvider,
+                        host = verifiedHost,
+                        isStateReadyForCurrentGeneration = readyMediaGenerationRef.get() == activeLoadGen,
+                        hasRealMediaPayload = hasRealMediaPayload,
+                        playWhenReady = shouldAutoPlay,
+                        hasVideoTrack = hasVideoTrack,
+                        renderedFirstFrame = true,
+                        playbackPositionAdvancedMs = (exoPlayer.currentPosition.coerceAtLeast(0L) - verificationStartPosMs).coerceAtLeast(0L)
+                    )
+                    if (verified) {
+                        pendingPlaybackVerificationGen = 0L
+                        if (overrideTestUri == null && verifiedHost != null) {
+                            val isHttps = working.url.startsWith("https://", ignoreCase = true)
+                            SmartDnsResolver.engine.recordVerifiedMediaStreamSuccess(
+                                host = verifiedHost,
+                                httpStatusCode = 200,
+                                bytesReceived = liveRedirectSession.receivedMediaBytes.get().coerceAtLeast(1L),
+                                tlsAttempted = isHttps,
+                                tlsSucceeded = isHttps,
+                                expectedSessionId = smartConnectSessionId
+                            )
+                            SmartDnsResolver.engine.clearRecoveryExclusions(verifiedHost)
+                        }
+                    }
+                }
                 if (overrideTestUri == null) {
                     val working = probedCandidate
                         ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }
@@ -1714,6 +2112,11 @@ fun VideoPlayer(
                     Player.STATE_READY -> {
                         hasReachedReady = true
                         hasReachedReadyFlag.set(true)
+                        val activeLoadGen = mediaLoadGenerationRef.get()
+                        val matchesCurrentGen = activeLoadGen > 0L && loadedChannelKeyRef.get() == currentChannelKey
+                        if (matchesCurrentGen) {
+                            readyMediaGenerationRef.set(activeLoadGen)
+                        }
                         isBuffering = false
                         hasError = false
                         isUnknownHostError = false
@@ -1721,9 +2124,51 @@ fun VideoPlayer(
                         isSslErrorState = false
                         errorTitle = null
                         errorMessage = null
+
+                        val working = probedCandidate
+                            ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }
+                        val verifiedHost = MediaNetworkClient.extractHostFromUrl(working.url)
+                        val verifiedProvider = verifiedHost?.let { SmartDnsResolver.engine.getLastResolutionMeta(it)?.providerId }
+                        val hasRealMediaPayload = overrideTestUri != null ||
+                            liveRedirectSession.hasReceivedBytes() ||
+                            liveRedirectSession.httpOpenedSuccessfully.get() ||
+                            liveRedirectSession.manifestOpenedSuccessfully
+
+                        if (matchesCurrentGen && hasRealMediaPayload) {
+                            val verifiedNow = SmartDnsResolver.recoveryController.tryVerifyPlayback(
+                                sessionId = smartConnectSessionId,
+                                providerId = verifiedProvider,
+                                host = verifiedHost,
+                                isStateReadyForCurrentGeneration = true,
+                                hasRealMediaPayload = true,
+                                playWhenReady = shouldAutoPlay,
+                                hasVideoTrack = hasVideoTrack,
+                                renderedFirstFrame = hasRenderedRealVideoFrame,
+                                playbackPositionAdvancedMs = 0L
+                            )
+                            if (verifiedNow) {
+                                pendingPlaybackVerificationGen = 0L
+                                if (overrideTestUri == null && verifiedHost != null) {
+                                    val isHttps = working.url.startsWith("https://", ignoreCase = true)
+                                    SmartDnsResolver.engine.recordVerifiedMediaStreamSuccess(
+                                        host = verifiedHost,
+                                        httpStatusCode = 200,
+                                        bytesReceived = liveRedirectSession.receivedMediaBytes.get().coerceAtLeast(1L),
+                                        tlsAttempted = isHttps,
+                                        tlsSucceeded = isHttps,
+                                        expectedSessionId = smartConnectSessionId
+                                    )
+                                    SmartDnsResolver.engine.clearRecoveryExclusions(verifiedHost)
+                                }
+                            } else {
+                                // Playback was requested: wait for real rendered video frame or playback position
+                                // advancement on this generation before promoting the DNS provider and emitting
+                                // MEDIA_PLAYBACK_VERIFIED (HTTP 200 / STATE_READY alone is never enough).
+                                pendingPlaybackVerificationGen = activeLoadGen
+                                verificationStartPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                            }
+                        }
                         if (overrideTestUri == null) {
-                            val working = probedCandidate
-                                ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }
                             StreamAccelerator.recordWorkingStream(
                                 rawChannelUrl = channel.streamUrl,
                                 workingCandidateUrl = working.url,
@@ -1732,12 +2177,18 @@ fun VideoPlayer(
                             )
                         }
 
+                        val isWatchPartyGuest = latestWatchPartyBridge?.isGuestInActiveRoom() == true
                         val liveBroadcast = isCurrentStreamLiveBroadcast()
                         val seekable = exoPlayer.isCurrentMediaItemSeekable
                         val rawDur = exoPlayer.duration
                         val validDur = if (rawDur > 0 && rawDur != C.TIME_UNSET) rawDur else 0L
 
-                        if (!liveBroadcast && seekable && validDur >= 15_000L) {
+                        if (isWatchPartyGuest) {
+                            // Disable local watch-history resume seek & banner while synced as a Watch Party guest
+                            // so local resume never conflicts with room playback position.
+                            pendingResumeSeekMs = 0L
+                            showResumeBanner = false
+                        } else if (!liveBroadcast && seekable && validDur >= 15_000L) {
                             vodSnapshot.durationMs = validDur
                             if (pendingResumeSeekMs >= 3_000L) {
                                 val target = pendingResumeSeekMs.coerceAtMost((validDur - 3_000L).coerceAtLeast(0L))
@@ -1913,11 +2364,25 @@ fun VideoPlayer(
                 val isConnectRefused = diagnosis.isConnectRefused
                 val isTimeout = diagnosis.isTimeout
 
-                // Never bypass or downgrade HTTPS on SSL/TLS certificate errors; report exact cause immediately.
-                if (isSslError && overrideTestUri == null) {
+                val networkSnapshot = SmartNetworkMonitor.currentSnapshot
+                val smartErrorClass = SmartDnsResolver.recoveryController.classifyError(
+                    throwable = error,
+                    errorCode = error.errorCode,
+                    networkConnected = networkSnapshot.isConnected,
+                    fallbackHttpStatus = httpStatus ?: lastHttpStatusCode
+                )
+                val retryAfterHeaderMs = if (smartErrorClass == SmartConnectErrorClass.HTTP_429) {
+                    SmartDnsResolver.recoveryController.extractRetryAfterMs(error)
+                } else {
+                    null
+                }
+
+                // Never bypass SSL/TLS or HTTP 451 legal blocks with DNS changes; report immediately.
+                if ((isSslError || smartErrorClass == SmartConnectErrorClass.HTTP_451) && overrideTestUri == null) {
+                    SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
                     hasError = true
                     isBuffering = false
-                    isSslErrorState = true
+                    isSslErrorState = isSslError
                     isContainerError = false
                     isUnknownHostError = false
                     errorTitle = diagnosis.title
@@ -1935,14 +2400,33 @@ fun VideoPlayer(
                     return
                 }
 
-                // Once a live channel has ALREADY played (hasReachedReady == true), never tear down
-                // LaunchedEffect or switch away from the working stream candidate on mid-stream drops;
-                // recover seamlessly in-place while keeping the current video frame on screen.
+                // Preserve VOD playback position before any recovery attempt so VOD never rewinds to 00:00
+                if (!isCurrentStreamLiveBroadcast() && !isWatchPartyActive) {
+                    val safeVodPos = maxOf(exoPlayer.currentPosition.coerceAtLeast(0L), vodSnapshot.positionMs)
+                    if (safeVodPos >= 3_000L) {
+                        vodSnapshot.positionMs = safeVodPos
+                        pendingResumeSeekMs = safeVodPos
+                    }
+                }
+
+                // Once a live channel has ALREADY played (hasReachedReady == true), try a fast
+                // in-place reconnect for momentary stream hiccups; for verified DNS/network drops,
+                // allow at most 1 quick in-place attempt before handing off to Smart Connect 2.0 DNS rotation!
+                val isDnsOrTransportDrop = smartErrorClass in setOf(
+                    SmartConnectErrorClass.UNKNOWN_HOST,
+                    SmartConnectErrorClass.NO_ROUTE_TO_HOST,
+                    SmartConnectErrorClass.CONNECT_EXCEPTION,
+                    SmartConnectErrorClass.SOCKET_TIMEOUT,
+                    SmartConnectErrorClass.MEDIA_READ_FAILURE
+                )
+                val maxInPlaceAttempts = if (isDnsOrTransportDrop) 1 else 4
                 if (overrideTestUri == null &&
                     hasReachedReady &&
                     isCurrentStreamLiveBroadcast() &&
                     !isContainerOrManifest &&
-                    inPlaceLiveRecoveries < 4
+                    smartErrorClass != SmartConnectErrorClass.HTTP_429 &&
+                    SmartDnsResolver.recoveryController.remainingBudgetMs() > 1_000L &&
+                    inPlaceLiveRecoveries < maxInPlaceAttempts
                 ) {
                     inPlaceLiveRecoveries++
                     liveRedirectSession.clearRedirectCache()
@@ -1950,17 +2434,140 @@ fun VideoPlayer(
                     if (!hasRenderedFirstFrame) {
                         isBuffering = true
                     }
-                    exoPlayer.seekToDefaultPosition()
+                    if (!exoPlayer.isCurrentMediaItemSeekable) {
+                        exoPlayer.seekToDefaultPosition()
+                    }
                     exoPlayer.prepare()
-                    exoPlayer.play()
+                    // Never auto-start playback if the user intentionally paused
+                    if (shouldAutoPlay) {
+                        exoPlayer.play()
+                    }
                     return
                 }
 
+                // Smart Connect automatic bounded recovery for transient DNS / route / connect / read / 429 Retry-After
+                if (overrideTestUri == null &&
+                    smartErrorClass in setOf(
+                        SmartConnectErrorClass.UNKNOWN_HOST,
+                        SmartConnectErrorClass.NO_ROUTE_TO_HOST,
+                        SmartConnectErrorClass.CONNECT_EXCEPTION,
+                        SmartConnectErrorClass.SOCKET_TIMEOUT,
+                        SmartConnectErrorClass.PLAYBACK_START_TIMEOUT,
+                        SmartConnectErrorClass.MEDIA_READ_FAILURE,
+                        SmartConnectErrorClass.HTTP_429
+                    )
+                ) {
+                    val activeHostForSmart = MediaNetworkClient.extractHostFromUrl(activeCandidate.url)
+                    val lastMeta = activeHostForSmart?.let { SmartDnsResolver.engine.getLastResolutionMeta(it) }
+                    val allowClassicFallback = lastMeta?.hadTlsVerificationError != true &&
+                        lastMeta?.isPolicyOrAuthoritativeBlock != true
+                    val availableDnsCandidates = if (
+                        activeHostForSmart != null &&
+                        smartErrorClass != SmartConnectErrorClass.HTTP_429 &&
+                        !networkSnapshot.shouldPreferSystemDns
+                    ) {
+                        SmartDnsResolver.engine.totalEligibleCandidateCount(
+                            host = activeHostForSmart,
+                            snapshot = networkSnapshot,
+                            allowClassicFallback = allowClassicFallback
+                        )
+                    } else {
+                        null
+                    }
+                    SmartDnsResolver.recoveryController.onMediaConnectFailed(
+                        sessionId = smartConnectSessionId,
+                        providerId = lastMeta?.providerId,
+                        attempt = SmartDnsResolver.recoveryController.currentAttemptCount(),
+                        totalCandidates = availableDnsCandidates ?: 0,
+                        host = activeHostForSmart,
+                        errorClass = smartErrorClass
+                    )
+                    val decision = SmartDnsResolver.recoveryController.evaluateRecovery(
+                        sessionId = smartConnectSessionId,
+                        errorClass = smartErrorClass,
+                        networkSnapshot = networkSnapshot,
+                        retryAfterHeaderMs = retryAfterHeaderMs,
+                        wasAuthoritativeNxDomain = lastMeta?.isPolicyOrAuthoritativeBlock == true,
+                        failedOnIpv6 = smartErrorClass == SmartConnectErrorClass.NO_ROUTE_TO_HOST,
+                        host = activeHostForSmart,
+                        availableDnsCandidates = availableDnsCandidates
+                    )
+                    val rotationPlan = if (decision.shouldRetry &&
+                        activeHostForSmart != null &&
+                        (decision.allowDnsAlternative || decision.preferIpv4Fallback)
+                    ) {
+                        exoPlayer.stop()
+                        SmartDnsResolver.engine.prepareNextProviderForRecovery(
+                            host = activeHostForSmart,
+                            sessionId = smartConnectSessionId,
+                            failedProviderId = lastMeta?.providerId,
+                            failedAddresses = lastMeta?.addresses.orEmpty(),
+                            preferIpv4Fallback = decision.preferIpv4Fallback,
+                            allowClassicFallback = allowClassicFallback
+                        )
+                    } else {
+                        null
+                    }
+                    val dnsRotationExhausted = rotationPlan != null &&
+                        rotationPlan.exhausted &&
+                        decision.allowDnsAlternative &&
+                        !decision.preferIpv4Fallback
+                    if (decision.shouldRetry && !dnsRotationExhausted) {
+                        if (rotationPlan != null && activeHostForSmart != null) {
+                            val redirectHost = (liveRedirectSession.activeRedirectUri ?: liveRedirectSession.pinnedRedirectUri)?.host
+                                ?.takeIf { !it.equals(activeHostForSmart, ignoreCase = true) }
+                            if (redirectHost != null) {
+                                SmartDnsResolver.engine.cache.invalidateHostRecord(redirectHost)
+                                SmartDnsResolver.engine.cache.invalidateHostProfile(redirectHost)
+                            }
+                            httpDataSourceFactory.rotateConnectionAttempt(
+                                remainingBudgetMs = SmartDnsResolver.recoveryController.remainingBudgetMs()
+                            )
+                            if (rotationPlan.nextProviderId != null) {
+                                SmartDnsResolver.recoveryController.onProviderRotated(
+                                    sessionId = smartConnectSessionId,
+                                    fromProvider = rotationPlan.previousProviderId,
+                                    toProvider = rotationPlan.nextProviderId,
+                                    attempt = rotationPlan.attemptIndex,
+                                    totalCandidates = rotationPlan.totalCandidates,
+                                    host = activeHostForSmart,
+                                    reason = smartErrorClass.name
+                                )
+                            }
+                        }
+                        liveRedirectSession.clearRedirectCache()
+                        // Reset readiness so mid-stream VOD reconnect reloads cleanly while
+                        // preserving pendingResumeSeekMs AND paused shouldAutoPlay state.
+                        hasReachedReady = false
+                        hasReachedReadyFlag.set(false)
+                        hasError = false
+                        isBuffering = true
+                        smartConnectPendingDelayMs = decision.delayMs
+                        smartConnectRetryNonce++
+                        return
+                    }
+                    if (smartErrorClass == SmartConnectErrorClass.HTTP_429) {
+                        SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
+                        SmartDnsResolver.engine.cancelInFlightQueries()
+                        StreamProbe.cancelActiveProbes()
+                        hasError = true
+                        isBuffering = false
+                        isSslErrorState = false
+                        isContainerError = false
+                        isUnknownHostError = false
+                        errorTitle = "Sunucu Yoğun (HTTP 429)"
+                        errorMessage = decision.userWaitMessage ?: diagnosis.userMessage
+                        return
+                    }
+                }
+
                 // Multi-stage automatic failover on the SAME original URL across format & User-Agent
-                // Strictly bounded by MAX_FAILOVER_ATTEMPTS and MAX_TOTAL_STARTUP_MS so dead links never spin forever
-                if (overrideTestUri == null && probedCandidate == null && httpStatus != 429) {
+                // Strictly bounded by MAX_FAILOVER_ATTEMPTS and shared 45s startup budget so dead links never spin forever
+                if (overrideTestUri == null && probedCandidate == null &&
+                    smartErrorClass != SmartConnectErrorClass.HTTP_429 && httpStatus != 429
+                ) {
                     val activeOrigin = extractOrigin(activeCandidate.url)
-                    val activeHost = CloudflareDns.extractHostFromUrl(activeCandidate.url)?.lowercase()
+                    val activeHost = MediaNetworkClient.extractHostFromUrl(activeCandidate.url)?.lowercase()
 
                     if (isDnsError && activeHost != null) {
                         failedHosts.add(activeHost)
@@ -1990,7 +2597,9 @@ fun VideoPlayer(
                         failedUrlFormats.add(activeCandidate.url to activeCandidate.formatKind)
                     }
 
+                    val remainingSharedBudget = SmartDnsResolver.recoveryController.remainingBudgetMs()
                     val withinBudget = failoverAttempts < MAX_FAILOVER_ATTEMPTS &&
+                        remainingSharedBudget > 1_000L &&
                         (System.currentTimeMillis() - loadAttemptStartMs) < MAX_TOTAL_STARTUP_MS
 
                     // If server returned a Content-Type that points to a different ExoPlayer format
@@ -2021,6 +2630,10 @@ fun VideoPlayer(
                         null
                     }
                     if (nextIdx != null) {
+                        // Do NOT bypass Smart Connect exclusions when moving to an alternative stream variant:
+                        // clear only the old attempt pin and isolate the connection pool.
+                        SmartDnsResolver.engine.clearPinnedAttemptForSession(smartConnectSessionId)
+                        httpDataSourceFactory.rotateConnectionAttempt(remainingBudgetMs = remainingSharedBudget)
                         failoverAttempts++
                         hasError = false
                         isBuffering = true
@@ -2032,13 +2645,14 @@ fun VideoPlayer(
                 val statusCode = diagnosis.httpStatusCode ?: lastHttpStatusCode
 
                 // Deep StreamProbe Rescue only when the server actually responded over HTTP or returned
-                // a container/manifest mismatch (never on SSL, DNS, ConnectRefused, or HTTP 429)
+                // a container/manifest mismatch (never on SSL, DNS, ConnectRefused, HTTP 429, or depleted budget)
                 val shouldRunDeepProbe = overrideTestUri == null &&
                     !didRunDeepProbe &&
                     !isSslError &&
                     !isDnsError &&
                     !isConnectRefused &&
                     statusCode != 429 &&
+                    SmartDnsResolver.recoveryController.remainingBudgetMs() >= 3_000L &&
                     (liveHttpOrigins.isNotEmpty() || isContainerOrManifest || isTimeout)
                 if (shouldRunDeepProbe) {
                     didRunDeepProbe = true
@@ -2050,6 +2664,7 @@ fun VideoPlayer(
                     return
                 }
 
+                SmartDnsResolver.recoveryController.cancelSession(smartConnectSessionId)
                 hasError = true
                 isBuffering = false
                 isSslErrorState = isSslError
@@ -2165,6 +2780,48 @@ fun VideoPlayer(
                 ) {
                     hasRenderedFirstFrame = true
                 }
+                val activeLoadGen = mediaLoadGenerationRef.get()
+                if (pendingPlaybackVerificationGen > 0L &&
+                    pendingPlaybackVerificationGen == activeLoadGen &&
+                    loadedChannelKeyRef.get() == currentChannelKey
+                ) {
+                    val livePos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val advancedMs = (livePos - verificationStartPosMs).coerceAtLeast(0L)
+                    val working = probedCandidate
+                        ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }
+                    val verifiedHost = MediaNetworkClient.extractHostFromUrl(working.url)
+                    val verifiedProvider = verifiedHost?.let { SmartDnsResolver.engine.getLastResolutionMeta(it)?.providerId }
+                    val hasRealMediaPayload = overrideTestUri != null ||
+                        liveRedirectSession.hasReceivedBytes() ||
+                        liveRedirectSession.httpOpenedSuccessfully.get() ||
+                        liveRedirectSession.manifestOpenedSuccessfully
+                    val verified = SmartDnsResolver.recoveryController.tryVerifyPlayback(
+                        sessionId = smartConnectSessionId,
+                        providerId = verifiedProvider,
+                        host = verifiedHost,
+                        isStateReadyForCurrentGeneration = readyMediaGenerationRef.get() == activeLoadGen,
+                        hasRealMediaPayload = hasRealMediaPayload,
+                        playWhenReady = shouldAutoPlay,
+                        hasVideoTrack = hasVideoTrack,
+                        renderedFirstFrame = hasRenderedRealVideoFrame,
+                        playbackPositionAdvancedMs = advancedMs
+                    )
+                    if (verified) {
+                        pendingPlaybackVerificationGen = 0L
+                        if (overrideTestUri == null && verifiedHost != null) {
+                            val isHttps = working.url.startsWith("https://", ignoreCase = true)
+                            SmartDnsResolver.engine.recordVerifiedMediaStreamSuccess(
+                                host = verifiedHost,
+                                httpStatusCode = 200,
+                                bytesReceived = liveRedirectSession.receivedMediaBytes.get().coerceAtLeast(1L),
+                                tlsAttempted = isHttps,
+                                tlsSucceeded = isHttps,
+                                expectedSessionId = smartConnectSessionId
+                            )
+                            SmartDnsResolver.engine.clearRecoveryExclusions(verifiedHost)
+                        }
+                    }
+                }
             } else if (state == Player.STATE_BUFFERING && !hasError) {
                 isBuffering = true
                 if (hasReachedReady && shouldAutoPlay && pendingResumeSeekMs == 0L) {
@@ -2217,8 +2874,13 @@ fun VideoPlayer(
                     val rendered = counters.renderedOutputBufferCount
                     val dropped = counters.droppedBufferCount
 
-                    if (rendered > 0 && !hasRenderedFirstFrame) {
-                        hasRenderedFirstFrame = true
+                    if (rendered > 0) {
+                        if (!hasRenderedFirstFrame) {
+                            hasRenderedFirstFrame = true
+                        }
+                        if (!hasRenderedRealVideoFrame) {
+                            hasRenderedRealVideoFrame = true
+                        }
                     }
 
                     // Only step down adaptive resolution in AUTO mode if multiple video tracks exist
@@ -2357,20 +3019,20 @@ fun VideoPlayer(
     Box(
         modifier = boxModifier
             .onPreviewKeyEvent { keyEvent ->
-                if (keyEvent.type != KeyEventType.KeyDown || isInPipMode) {
+                if (keyEvent.type != KeyEventType.KeyDown || isInPipMode || isWatchPartyChatOpen) {
                     return@onPreviewKeyEvent false
                 }
                 when (keyEvent.nativeKeyEvent.keyCode) {
                     KeyEvent.KEYCODE_CHANNEL_UP,
                     KeyEvent.KEYCODE_MEDIA_NEXT -> {
                         areControlsVisible = true
-                        onNextChannel()
+                        navigateNextChannel()
                         true
                     }
                     KeyEvent.KEYCODE_CHANNEL_DOWN,
                     KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
                         areControlsVisible = true
-                        onPreviousChannel()
+                        navigatePreviousChannel()
                         true
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
@@ -2504,17 +3166,60 @@ fun VideoPlayer(
                         strokeWidth = 3.dp,
                         modifier = Modifier.size(48.dp)
                     )
-                    if (!isMiniPlayer && !isInPipMode && loadingStatusText.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = loadingStatusText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.86f),
-                            maxLines = 1
-                        )
+                    if (!isMiniPlayer && !isInPipMode) {
+                        if (smartConnectUiState.isOptimizing && smartConnectUiState.message.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(20.dp))
+                                    .background(Color.Black.copy(alpha = 0.72f))
+                                    .border(
+                                        width = 1.dp,
+                                        color = SoykenGold.copy(alpha = 0.55f),
+                                        shape = RoundedCornerShape(20.dp)
+                                    )
+                                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                                    .testTag("smart_connect_optimizing_banner")
+                            ) {
+                                Text(
+                                    text = smartConnectUiState.message,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.Medium
+                                    ),
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        } else if (loadingStatusText.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Text(
+                                text = loadingStatusText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.86f),
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
+        }
+
+        // Watch Party Danmaku (Bullet-Chat) Overlay — strictly visual, animates even when paused,
+        // automatically hidden in PiP, Mini-Player, when disabled, or while Chat Panel is open.
+        if (isWatchPartyActive && !hasError) {
+            WatchPartyDanmakuOverlay(
+                roomId = watchPartyActiveRoomId,
+                queuedItems = watchPartyDanmakuQueue,
+                preferences = watchPartyChatPreferences,
+                areControlsVisible = areControlsVisible,
+                isChatPanelOpen = isWatchPartyChatOpen,
+                isInPipMode = isInPipMode,
+                isMiniPlayer = isMiniPlayer,
+                isTvDevice = isTvDevice,
+                onConsumeQueuedItems = onConsumeWatchPartyDanmaku,
+                modifier = Modifier.fillMaxSize()
+            )
         }
 
         // Error Overlay
@@ -2587,7 +3292,16 @@ fun VideoPlayer(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(SoykenGold)
                                     .clickable {
-                                        CloudflareDns.invalidateHost(channel.streamUrl)
+                                        val retryHost = MediaNetworkClient.extractHostFromUrl(
+                                            (probedCandidate ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }).url
+                                        ) ?: MediaNetworkClient.extractHostFromUrl(channel.streamUrl)
+                                        val rateLimitWaitMs = SmartDnsResolver.recoveryController.remainingRateLimitWaitMs(retryHost)
+                                        if (rateLimitWaitMs > 0L) {
+                                            val waitSec = ((rateLimitWaitMs + 999L) / 1_000L).coerceAtLeast(1L)
+                                            errorTitle = "Sunucu Yoğun (HTTP 429)"
+                                            errorMessage = "Sunucu geçici hız sınırı uyguladı (HTTP 429). Lütfen $waitSec saniye bekleyip tekrar deneyin."
+                                            return@clickable
+                                        }
                                         failedOrigins.clear()
                                         failedHosts.clear()
                                         liveHttpOrigins.clear()
@@ -2597,6 +3311,9 @@ fun VideoPlayer(
                                         lastHttpStatusCode = null
                                         failoverAttempts = 0
                                         loadAttemptStartMs = System.currentTimeMillis()
+                                        retryHost?.let { SmartDnsResolver.engine.clearRecoveryExclusions(it) }
+                                        httpDataSourceFactory.rotateConnectionAttempt()
+                                        smartConnectSessionId = SmartDnsResolver.recoveryController.startSession()
                                         loadingStatusText = "Yayına bağlanılıyor..."
                                         overrideTestUri = null
                                         probedCandidate = null
@@ -2628,7 +3345,16 @@ fun VideoPlayer(
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(MaterialTheme.colorScheme.surfaceVariant)
                                     .clickable {
-                                        CloudflareDns.invalidateHost(channel.streamUrl)
+                                        val retryHost = MediaNetworkClient.extractHostFromUrl(
+                                            (probedCandidate ?: streamCandidates.getOrElse(candidateIndex) { streamCandidates.first() }).url
+                                        ) ?: MediaNetworkClient.extractHostFromUrl(channel.streamUrl)
+                                        val rateLimitWaitMs = SmartDnsResolver.recoveryController.remainingRateLimitWaitMs(retryHost)
+                                        if (rateLimitWaitMs > 0L) {
+                                            val waitSec = ((rateLimitWaitMs + 999L) / 1_000L).coerceAtLeast(1L)
+                                            errorTitle = "Sunucu Yoğun (HTTP 429)"
+                                            errorMessage = "Sunucu geçici hız sınırı uyguladı (HTTP 429). Lütfen $waitSec saniye bekleyip tekrar deneyin."
+                                            return@clickable
+                                        }
                                         failedOrigins.clear()
                                         failedHosts.clear()
                                         liveHttpOrigins.clear()
@@ -2638,6 +3364,9 @@ fun VideoPlayer(
                                         lastHttpStatusCode = null
                                         failoverAttempts = 0
                                         loadAttemptStartMs = System.currentTimeMillis()
+                                        retryHost?.let { SmartDnsResolver.engine.clearRecoveryExclusions(it) }
+                                        httpDataSourceFactory.rotateConnectionAttempt()
+                                        smartConnectSessionId = SmartDnsResolver.recoveryController.startSession()
                                         loadingStatusText = "Yayına bağlanılıyor..."
                                         overrideTestUri = null
                                         probedCandidate = null
@@ -2742,9 +3471,10 @@ fun VideoPlayer(
             }
         }
 
-        // Resume Playback Notification Pill
+        // Resume Playback Notification Pill (disabled while synced as a Watch Party guest)
+        val isGuestLockedForUi = latestWatchPartyBridge?.isGuestInActiveRoom() == true
         AnimatedVisibility(
-            visible = showResumeBanner && !hasError && !isLiveStream && !isMiniPlayer && !isInPipMode,
+            visible = showResumeBanner && !isGuestLockedForUi && !hasError && !isLiveStream && !isMiniPlayer && !isInPipMode,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
@@ -2774,12 +3504,21 @@ fun VideoPlayer(
                         .clip(RoundedCornerShape(10.dp))
                         .background(SoykenGold)
                         .clickable {
+                            val bridge = latestWatchPartyBridge
+                            if (bridge != null && bridge.handleGuestControlAttempt()) {
+                                showResumeBanner = false
+                                return@clickable
+                            }
                             pendingResumeSeekMs = 0L
                             vodSnapshot.positionMs = 0L
                             exoPlayer.seekTo(0L)
                             currentPositionMs = 0L
                             latestOnResetProgress()
                             showResumeBanner = false
+                            bridge?.onHostPlayerAction(
+                                action = WatchPartyPlaybackAction.SEEK,
+                                overridePositionMs = 0L
+                            )
                         }
                         .padding(horizontal = 8.dp, vertical = 3.dp)
                         .testTag("restart_from_beginning_button"),
@@ -2900,7 +3639,7 @@ fun VideoPlayer(
                             .size(32.dp)
                             .clip(CircleShape)
                             .background(Color.Black.copy(alpha = 0.5f))
-                            .clickable { onPreviousChannel() }
+                            .clickable { navigatePreviousChannel() }
                             .testTag("mini_prev_button"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -2936,7 +3675,7 @@ fun VideoPlayer(
                             .size(32.dp)
                             .clip(CircleShape)
                             .background(Color.Black.copy(alpha = 0.5f))
-                            .clickable { onNextChannel() }
+                            .clickable { navigateNextChannel() }
                             .testTag("mini_next_button"),
                         contentAlignment = Alignment.Center
                     ) {
@@ -3151,7 +3890,7 @@ fun VideoPlayer(
                     horizontalArrangement = Arrangement.Center
                 ) {
                     IconButton(
-                        onClick = onPreviousChannel,
+                        onClick = { navigatePreviousChannel() },
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("prev_channel_button")
@@ -3224,7 +3963,7 @@ fun VideoPlayer(
                     Spacer(modifier = Modifier.width(10.dp))
 
                     IconButton(
-                        onClick = onNextChannel,
+                        onClick = { navigateNextChannel() },
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("next_channel_button")
@@ -3330,8 +4069,13 @@ fun VideoPlayer(
                                     .toFloat()
                                     .coerceIn(0f, durationMs.toFloat()),
                                 onValueChange = {
-                                    isScrubbing = true
-                                    scrubPositionMs = it.toLong()
+                                    val bridge = latestWatchPartyBridge
+                                    if (bridge != null && bridge.isGuestInActiveRoom()) {
+                                        isScrubbing = false
+                                    } else {
+                                        isScrubbing = true
+                                        scrubPositionMs = it.toLong()
+                                    }
                                 },
                                 onValueChangeFinished = {
                                     val bridge = latestWatchPartyBridge
@@ -3461,11 +4205,15 @@ fun VideoPlayer(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(
-                            text = "Görünüm: ${resizeLabels[resizeModeIndex]}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.LightGray
-                        )
+                        if (isWatchPartyActive && !isFullscreen) {
+                            Spacer(modifier = Modifier.width(1.dp))
+                        } else {
+                            Text(
+                                text = "Görünüm: ${resizeLabels[resizeModeIndex]}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.LightGray
+                            )
+                        }
 
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -3553,6 +4301,37 @@ fun VideoPlayer(
                     }
                 }
             }
+        }
+
+        // Watch Party Quick Chat Button — visible ONLY when Watch Party is active (host & guest),
+        // stays subtly accessible when controls hide, and avoids all player controls/subtitles/timeline.
+        if (isWatchPartyActive && !isMiniPlayer && !isInPipMode && !hasError && !isWatchPartyChatOpen) {
+            val chatButtonModifier = when {
+                !areControlsVisible -> Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(
+                        top = if (isTvDevice) 18.dp else 10.dp,
+                        end = if (isTvDevice) 24.dp else 10.dp
+                    )
+                isFullscreen -> Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(
+                        top = 60.dp,
+                        end = if (isTvDevice) 24.dp else 14.dp
+                    )
+                else -> Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 10.dp, bottom = 4.dp)
+            }
+
+            WatchPartyChatButton(
+                unreadCount = watchPartyUnreadCount,
+                showUnreadBadge = watchPartyChatPreferences.unreadBadgeEnabled,
+                areControlsVisible = areControlsVisible,
+                isChatOpen = isWatchPartyChatOpen,
+                onClick = onToggleWatchPartyChat,
+                modifier = chatButtonModifier
+            )
         }
     }
 

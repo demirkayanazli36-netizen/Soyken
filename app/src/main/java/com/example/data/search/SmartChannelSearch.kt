@@ -1,5 +1,6 @@
 package com.example.data.search
 
+import com.example.data.category.SmartCategoryFilter
 import com.example.data.model.Channel
 import java.text.Normalizer
 import java.util.Locale
@@ -226,25 +227,32 @@ object SmartChannelSearch {
     fun searchChannels(
         allPlaylistChannels: List<Channel>,
         selectedCategory: String,
-        rawQuery: String
+        rawQuery: String,
+        recentlyWatchedOrder: Map<Long, Int> = emptyMap()
     ): SmartSearchSplit {
         return searchIndexedChannels(
             indexedPlaylistChannels = buildIndex(allPlaylistChannels),
             selectedCategory = selectedCategory,
-            rawQuery = rawQuery
+            rawQuery = rawQuery,
+            recentlyWatchedOrder = recentlyWatchedOrder
         )
     }
 
     fun searchIndexedChannels(
         indexedPlaylistChannels: List<IndexedChannel>,
         selectedCategory: String,
-        rawQuery: String
+        rawQuery: String,
+        recentlyWatchedOrder: Map<Long, Int> = emptyMap()
     ): SmartSearchSplit {
         if (indexedPlaylistChannels.isEmpty()) {
             return SmartSearchSplit()
         }
 
-        val categoryFiltered = filterByCategory(indexedPlaylistChannels, selectedCategory)
+        val categoryFiltered = filterByCategory(
+            channels = indexedPlaylistChannels,
+            selectedCategory = selectedCategory,
+            recentlyWatchedOrder = recentlyWatchedOrder
+        )
 
         if (rawQuery.isBlank()) {
             return SmartSearchSplit(
@@ -271,7 +279,7 @@ object SmartChannelSearch {
 
         // If user is inside a specific category (not "Tümü") and no strong match was found,
         // automatically search across all playlist categories so the user still finds their movie/channel!
-        if (selectedCategory != "Tümü" && primaryEvaluation.directMatches.isEmpty()) {
+        if (selectedCategory != SmartCategoryFilter.ALL_ID && primaryEvaluation.directMatches.isEmpty()) {
             val globalEvaluation = evaluateCandidates(
                 candidates = indexedPlaylistChannels,
                 rawQuery = rawQuery,
@@ -317,11 +325,26 @@ object SmartChannelSearch {
 
     private fun filterByCategory(
         channels: List<IndexedChannel>,
-        selectedCategory: String
+        selectedCategory: String,
+        recentlyWatchedOrder: Map<Long, Int> = emptyMap()
     ): List<IndexedChannel> {
-        return when (selectedCategory) {
-            "Tümü" -> channels
-            "⭐ Favoriler" -> channels.filter { it.channel.isFavorite }
+        return when {
+            selectedCategory == SmartCategoryFilter.ALL_ID -> channels
+            selectedCategory == SmartCategoryFilter.FAVORITES_ID ->
+                channels.filter { it.channel.isFavorite }
+            selectedCategory == SmartCategoryFilter.RECENTLY_WATCHED_ID -> {
+                if (recentlyWatchedOrder.isEmpty()) {
+                    emptyList()
+                } else {
+                    channels
+                        .filter { it.channel.id in recentlyWatchedOrder }
+                        .sortedBy { recentlyWatchedOrder[it.channel.id] ?: Int.MAX_VALUE }
+                }
+            }
+            selectedCategory.startsWith(SmartCategoryFilter.CATEGORY_ID_PREFIX) -> {
+                val exactRaw = selectedCategory.removePrefix(SmartCategoryFilter.CATEGORY_ID_PREFIX)
+                channels.filter { it.channel.category == exactRaw }
+            }
             else -> channels.filter { it.channel.category.equals(selectedCategory, ignoreCase = true) }
         }
     }

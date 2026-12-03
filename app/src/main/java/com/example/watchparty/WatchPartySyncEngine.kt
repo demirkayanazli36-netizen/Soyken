@@ -120,6 +120,51 @@ object WatchPartySyncEngine {
         }
     }
 
+    /**
+     * Returns `true` ONLY when ExoPlayer is ready with a loaded non-live finite timeline.
+     * Supports short VOD clips (no 15-second minimum duration threshold).
+     */
+    fun isTelemetryVerifiedVod(telemetry: WatchPartyPlayerTelemetry): Boolean {
+        return telemetry.isReady &&
+            telemetry.isTimelineReady &&
+            !telemetry.isLive &&
+            telemetry.durationMs > 0L
+    }
+
+    /**
+     * Returns `true` ONLY when ExoPlayer is ready with a loaded live timeline
+     * (including DVR-capable live streams even if `durationMs > 0` or `positionMs > 0`).
+     */
+    fun isTelemetryVerifiedLive(telemetry: WatchPartyPlayerTelemetry): Boolean {
+        return telemetry.isReady &&
+            telemetry.isTimelineReady &&
+            telemetry.isLive
+    }
+
+    /**
+     * Returns `true` when [telemetry] is already playing the same content as [incoming],
+     * including safe `wp_live_tv_*` <-> `wp_vod_*` transitions for the exact same item
+     * without equating unrelated items that happen to share a title.
+     */
+    fun isSameContent(
+        incoming: WatchPartyPlaybackState,
+        telemetry: WatchPartyPlayerTelemetry
+    ): Boolean {
+        if (incoming.contentId.isBlank() || telemetry.activeContentId.isBlank()) return false
+        if (incoming.contentId == telemetry.activeContentId) return true
+        if (telemetry.alternateContentId.isNotBlank() &&
+            incoming.contentId == telemetry.alternateContentId
+        ) {
+            return WatchPartyContentDescriptor.areCrossTypeMetadataCompatible(
+                incomingTvgId = incoming.tvgId,
+                incomingCategoryHint = incoming.categoryHint,
+                localTvgId = telemetry.activeTvgId,
+                localCategoryHint = telemetry.activeCategoryHint
+            )
+        }
+        return false
+    }
+
     fun evaluate(
         incoming: WatchPartyPlaybackState,
         telemetry: WatchPartyPlayerTelemetry,
@@ -138,17 +183,16 @@ object WatchPartySyncEngine {
 
         val targetSpeed = clampPlaybackSpeed(incoming.playbackSpeed)
 
-        // 2. Detect content change (either explicit action or mismatched activeContentId).
-        // On reconnect/manual forceResync, if the local player already has incoming.contentId loaded,
-        // fall through to position resync instead of redundantly reloading the same media.
-        val alreadyOnTargetContent = incoming.contentId.isNotBlank() &&
-            telemetry.activeContentId.isNotBlank() &&
-            incoming.contentId == telemetry.activeContentId
+        // 2. Detect genuine content change (either explicit CONTENT_CHANGE to another item or
+        // mismatched activeContentId). If the local player already has the same content loaded
+        // (including a safe wp_live_tv_* <-> wp_vod_* type correction for the exact same media),
+        // fall through to position/state sync instead of redundantly reloading media.
+        val alreadyOnTargetContent = isSameContent(incoming, telemetry)
         val contentChanged = (incoming.action == WatchPartyPlaybackAction.CONTENT_CHANGE &&
-            !(forceResync && alreadyOnTargetContent)) ||
+            !alreadyOnTargetContent) ||
             (incoming.contentId.isNotBlank() &&
                 telemetry.activeContentId.isNotBlank() &&
-                incoming.contentId != telemetry.activeContentId)
+                !alreadyOnTargetContent)
 
         if (contentChanged) {
             val targetPos = if (incoming.contentType == WatchPartyContentType.VOD) {
@@ -166,8 +210,21 @@ object WatchPartySyncEngine {
             )
         }
 
-        // 3. Live TV synchronization (honest DVR vs non-DVR behavior)
-        if (incoming.contentType == WatchPartyContentType.LIVE_TV || telemetry.isLive) {
+        // 3. Separate VOD vs Live TV sync using verified ready ExoPlayer timeline first.
+        // - Verified ready VOD ALWAYS runs VOD sync (even for legacy/misclassified LIVE_TV rooms),
+        //   preventing SyncLiveEdge / seekToDefaultPosition() rewind-to-start bugs.
+        // - Verified ready Live TV ALWAYS runs Live TV sync (preserving DVR Live TV even on SEEK).
+        // - Unready player NEVER hijacks a VOD room into Live TV sync due to temporary isLive=true.
+        val telemetryVerifiedVod = isTelemetryVerifiedVod(telemetry)
+        val telemetryVerifiedLive = isTelemetryVerifiedLive(telemetry)
+        val shouldUseVodSync = when {
+            telemetryVerifiedVod -> true
+            telemetryVerifiedLive -> false
+            incoming.contentType == WatchPartyContentType.VOD -> true
+            else -> false
+        }
+
+        if (!shouldUseVodSync) {
             return evaluateLiveTv(
                 incoming = incoming,
                 telemetry = telemetry,
@@ -278,14 +335,23 @@ object WatchPartySyncEngine {
     ): WatchPartySyncDecision {
         val targetOffsetMs = incoming.liveOffset.coerceAtLeast(0L)
 
-        // Without DVR support, keep playback aligned to live edge and respect play/pause honestly.
+        // Without DVR support, respect PAUSE without jumping to live edge, and align to live edge
+        // only when actively playing / resuming / resyncing.
         if (!telemetry.isDvrSupported) {
+            if (!incoming.isPlaying) {
+                return WatchPartySyncDecision.ApplyState(
+                    sequence = incoming.commandSequence,
+                    shouldPlay = false,
+                    playbackSpeed = 1.0f,
+                    targetPositionMs = null
+                )
+            }
             val needsLiveEdgeJump = forceResync ||
-                (incoming.isPlaying && !telemetry.isPlaying) ||
+                !telemetry.isPlaying ||
                 incoming.action == WatchPartyPlaybackAction.RESUME
             return WatchPartySyncDecision.SyncLiveEdge(
                 sequence = incoming.commandSequence,
-                shouldPlay = incoming.isPlaying,
+                shouldPlay = true,
                 targetLiveOffsetMs = 0L,
                 useLiveEdge = needsLiveEdgeJump || targetOffsetMs <= LIVE_DRIFT_SEEK_THRESHOLD_MS,
                 supportsDvr = false
@@ -299,11 +365,20 @@ object WatchPartySyncEngine {
             liveDriftMs > LIVE_DRIFT_SEEK_THRESHOLD_MS
 
         if (shouldJump) {
+            val useLiveEdge = incoming.isPlaying && targetOffsetMs <= LIVE_DRIFT_SEEK_THRESHOLD_MS
+            if (!incoming.isPlaying && targetOffsetMs <= LIVE_DRIFT_SEEK_THRESHOLD_MS && !forceResync) {
+                return WatchPartySyncDecision.ApplyState(
+                    sequence = incoming.commandSequence,
+                    shouldPlay = false,
+                    playbackSpeed = 1.0f,
+                    targetPositionMs = null
+                )
+            }
             return WatchPartySyncDecision.SyncLiveEdge(
                 sequence = incoming.commandSequence,
                 shouldPlay = incoming.isPlaying,
                 targetLiveOffsetMs = targetOffsetMs,
-                useLiveEdge = targetOffsetMs <= LIVE_DRIFT_SEEK_THRESHOLD_MS,
+                useLiveEdge = useLiveEdge,
                 supportsDvr = true
             )
         }

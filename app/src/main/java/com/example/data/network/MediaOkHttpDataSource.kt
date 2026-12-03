@@ -21,31 +21,73 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 
 /**
- * Media3 [HttpDataSource] backed by [OkHttpClient] + [CloudflareDns] (`1dot1dot1dot1.cloudflare-dns.com`)
- * so all ExoPlayer HLS (.m3u8), MPEG-TS (.ts), DASH (.mpd), progressive VOD (.mp4/.mkv), and
- * 301/302 CDN redirect connections resolve through `1dot1dot1dot1.cloudflare-dns.com` instead
- * of Android's default `HttpURLConnection` system DNS.
+ * Media3 [HttpDataSource] backed by [MediaNetworkClient] (standard system DNS by default)
+ * for ExoPlayer HLS (.m3u8), MPEG-TS (.ts), DASH (.mpd), progressive VOD (.mp4/.mkv), and
+ * HTTP/HTTPS 301/302 redirect connections, preserving headers, cookies, Range requests,
+ * and standard TLS verification.
  */
 @OptIn(UnstableApi::class)
-class CloudflareOkHttpDataSource(
+class MediaOkHttpDataSource(
     private val client: OkHttpClient,
     private val userAgent: String?,
     private val defaultRequestProperties: HttpDataSource.RequestProperties
 ) : BaseDataSource(/* isNetwork = */ true), HttpDataSource {
 
     class Factory(
-        connectTimeoutMs: Long = 6_000L,
-        readTimeoutMs: Long = 15_000L
+        private val connectTimeoutMs: Long = 6_000L,
+        private val readTimeoutMs: Long = 15_000L
     ) : HttpDataSource.Factory {
 
-        private val sharedClient: OkHttpClient = CloudflareDns.createHttpClient(
+        @Volatile
+        private var activeClient: OkHttpClient = MediaNetworkClient.createHttpClient(
             connectTimeoutMs = connectTimeoutMs,
-            readTimeoutMs = readTimeoutMs
+            readTimeoutMs = readTimeoutMs,
+            enableMediaProfilePromotion = true
         )
         private val defaultRequestProperties = HttpDataSource.RequestProperties()
 
         @Volatile
         private var userAgent: String? = null
+
+        fun cancelActiveCalls() {
+            val client = activeClient
+            runCatching { client.dispatcher.cancelAll() }
+            runCatching { client.connectionPool.evictAll() }
+        }
+
+        /**
+         * Called on every Smart Connect 2.0 DNS provider rotation:
+         * 1. Cancels stale in-flight OkHttp calls.
+         * 2. Evicts all sockets from the previous ConnectionPool + shared pool.
+         * 3. Swaps to a fresh isolated OkHttpClient with a brand-new ConnectionPool so
+         *    OkHttp physically cannot reuse an old socket from the failed provider/IP.
+         */
+        fun rotateConnectionAttempt(
+            dnsOverride: okhttp3.Dns? = null,
+            remainingBudgetMs: Long? = null
+        ) {
+            val previous = activeClient
+            runCatching { previous.dispatcher.cancelAll() }
+            runCatching { previous.connectionPool.evictAll() }
+            MediaNetworkClient.cancelActiveMediaCallsAndEvictPools()
+            val boundedBudget = remainingBudgetMs?.coerceAtLeast(1_500L)
+            val effectiveConnectMs = if (boundedBudget != null) {
+                minOf(connectTimeoutMs, boundedBudget)
+            } else {
+                connectTimeoutMs
+            }
+            val effectiveReadMs = if (boundedBudget != null) {
+                minOf(readTimeoutMs, boundedBudget)
+            } else {
+                readTimeoutMs
+            }
+            activeClient = MediaNetworkClient.createIsolatedMediaAttemptClient(
+                connectTimeoutMs = effectiveConnectMs,
+                readTimeoutMs = effectiveReadMs,
+                dnsOverride = dnsOverride,
+                enableMediaProfilePromotion = true
+            )
+        }
 
         fun setUserAgent(userAgent: String?): Factory {
             this.userAgent = userAgent
@@ -60,8 +102,8 @@ class CloudflareOkHttpDataSource(
         }
 
         override fun createDataSource(): HttpDataSource {
-            return CloudflareOkHttpDataSource(
-                client = sharedClient,
+            return MediaOkHttpDataSource(
+                client = activeClient,
                 userAgent = userAgent,
                 defaultRequestProperties = defaultRequestProperties
             )
@@ -81,6 +123,7 @@ class CloudflareOkHttpDataSource(
     private var opened = false
     private var bytesToRead: Long = 0L
     private var bytesRead: Long = 0L
+    private var reportedVerifiedMediaBytes = false
 
     override fun getUri(): Uri? = resolvedUri
 
@@ -106,13 +149,10 @@ class CloudflareOkHttpDataSource(
         this.dataSpec = dataSpec
         this.bytesRead = 0L
         this.bytesToRead = 0L
+        this.reportedVerifiedMediaBytes = false
         transferInitializing(dataSpec)
 
         val urlString = dataSpec.uri.toString()
-
-        // OkHttp's configured CloudflareDns resolves domain names automatically (with 0ms cache
-        // and 0ms IP-literal fast-path) without blocking segment opens on extra handshakes.
-        CloudflareDns.warmUpAsync()
 
         val httpUrl = urlString.toHttpUrlOrNull()
             ?: throw HttpDataSource.HttpDataSourceException(
@@ -318,6 +358,21 @@ class CloudflareOkHttpDataSource(
         }
 
         bytesRead += readCount
+        if (!reportedVerifiedMediaBytes && readCount > 0) {
+            val statusCode = response?.code ?: -1
+            if (statusCode in 200..299) {
+                reportedVerifiedMediaBytes = true
+                val host = resolvedUri?.host ?: dataSpec?.uri?.host.orEmpty()
+                val isHttps = (resolvedUri?.scheme ?: dataSpec?.uri?.scheme).equals("https", ignoreCase = true)
+                MediaNetworkClient.reportVerifiedMediaBytes(
+                    host = host,
+                    httpStatusCode = statusCode,
+                    bytesReceived = readCount.toLong(),
+                    tlsAttempted = isHttps,
+                    tlsSucceeded = isHttps
+                )
+            }
+        }
         bytesTransferred(readCount)
         return readCount
     }

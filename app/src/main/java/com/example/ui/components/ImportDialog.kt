@@ -233,14 +233,6 @@ fun ImportDialog(
                                     .padding(4.dp)
                             )
                         }
-
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        Text(
-                            text = "DNS: 1dot1dot1dot1.cloudflare-dns.com üzerinden bağlanır",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
 
                     1 -> {

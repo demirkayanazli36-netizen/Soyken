@@ -70,6 +70,7 @@ import com.example.billing.PremiumFeature
 import com.example.billing.PremiumGatePolicy
 import com.example.data.model.Channel
 import com.example.ui.theme.SoykenGold
+import com.example.watchparty.WatchPartyChatPreferences
 import com.example.watchparty.WatchPartyCodeValidator
 import com.example.watchparty.WatchPartyConfig
 import com.example.watchparty.WatchPartyConnectionState
@@ -104,6 +105,7 @@ fun WatchPartyDialog(
     onSendPlaybackAction: (WatchPartyPlaybackAction, Boolean) -> Unit,
     onRequestResync: () -> Unit,
     onSendMessage: (String, (Boolean) -> Unit) -> Unit,
+    onUpdateChatPreferences: ((WatchPartyChatPreferences) -> WatchPartyChatPreferences) -> Unit = {},
     onConsumePendingDeepLinkCode: () -> Unit = {},
     onClearError: () -> Unit,
     onClearNotice: () -> Unit
@@ -114,6 +116,7 @@ fun WatchPartyDialog(
     var roomCodeInput by remember { mutableStateOf("") }
     var chatInput by remember { mutableStateOf("") }
     var copiedFeedback by remember { mutableStateOf(false) }
+    var showChatSettings by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.pendingDeepLinkRoomCode, state.isInRoom) {
         val pendingCode = state.pendingDeepLinkRoomCode
@@ -991,6 +994,34 @@ fun WatchPartyDialog(
                             }
                         }
                     }
+                }
+
+                // Local Watch Party Chat & Danmaku Preferences (available in both lobby and active room)
+                OutlinedButton(
+                    onClick = { showChatSettings = !showChatSettings },
+                    border = BorderStroke(1.dp, SoykenGold.copy(alpha = if (showChatSettings) 0.85f else 0.45f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("watch_party_toggle_chat_settings_button")
+                ) {
+                    Text(
+                        text = if (showChatSettings) {
+                            "Sohbet ve Kayan Mesaj Ayarlarını Gizle"
+                        } else {
+                            "Sohbet ve Kayan Mesaj Ayarları"
+                        },
+                        color = SoykenGold,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (showChatSettings) {
+                    WatchPartyChatSettingsSection(
+                        preferences = state.chatPreferences,
+                        onUpdatePreferences = onUpdateChatPreferences
+                    )
                 }
             }
         }

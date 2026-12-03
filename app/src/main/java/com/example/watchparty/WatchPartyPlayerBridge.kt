@@ -43,7 +43,7 @@ object WatchPartyLocalContentMatcher {
             channel to WatchPartyContentDescriptor.fromChannel(channel)
         }
 
-        // Tier 1: Exact deterministic contentId match
+        // Tier 1a: Exact deterministic contentId match
         if (descriptor.contentId.isNotBlank()) {
             val contentIdMatches = indexed.filter { (_, localDesc) ->
                 localDesc.contentId == descriptor.contentId
@@ -53,6 +53,30 @@ object WatchPartyLocalContentMatcher {
                     candidates = contentIdMatches,
                     descriptor = descriptor,
                     strategy = "contentId"
+                )
+            }
+
+            // Tier 1b: Safe cross-type contentId compatibility (wp_live_tv_* <-> wp_vod_*)
+            // strictly validated against tvgId and categoryHint so unrelated items sharing a title
+            // are never equated.
+            val crossTypeMatches = indexed.filter { (channel, localDesc) ->
+                val altId = WatchPartyContentDescriptor.alternateContentIdFor(
+                    channel = channel,
+                    primaryType = localDesc.contentType
+                )
+                altId == descriptor.contentId &&
+                    WatchPartyContentDescriptor.areCrossTypeMetadataCompatible(
+                        incomingTvgId = descriptor.tvgId,
+                        incomingCategoryHint = descriptor.categoryHint,
+                        localTvgId = localDesc.tvgId,
+                        localCategoryHint = localDesc.categoryHint
+                    )
+            }
+            if (crossTypeMatches.isNotEmpty()) {
+                return resolveCandidates(
+                    candidates = crossTypeMatches,
+                    descriptor = descriptor,
+                    strategy = "crossTypeContentId"
                 )
             }
         }
@@ -794,17 +818,25 @@ interface WatchPartyPlayerTarget {
     fun getCurrentPlaybackSpeed(): Float
 }
 
+data class WatchPartyHostCreateRoomParams(
+    val descriptor: WatchPartyContentDescriptor,
+    val telemetry: WatchPartyPlayerTelemetry
+)
+
 /**
  * Pure JVM-testable coordinator bridging Watch Party session state with the single active player.
  *
  * Responsibilities:
- * - Captures real host telemetry for `createRoom` and all host playback commands.
+ * - Captures verified real host telemetry for `createRoom` and all host playback commands.
  * - Unifies host controls across `PlayerView` and `WatchPartyDialog` through one coalesced path.
  * - Suppresses feedback loops when applying remote decisions to ExoPlayer.
- * - Defers seek / live-edge alignment while buffering or timeline is not ready, replaying on ready.
- * - Enforces honest DVR vs non-DVR Live TV rules (never calls `seekTo(pos)` on non-DVR live streams).
- * - Resets temporary catch-up/slow-down speed (`0.95x`/`1.05x`) on convergence and room exit.
- * - Guards against stale/cross-room commands and cancels pending work on room change/exit.
+ * - Binds deferred decisions to roomId, contentId, commandSequence, and mediaGeneration so
+ *   stale old-media READY events can never consume a new channel's seek/sync decision.
+ * - Enforces honest DVR vs non-DVR Live TV rules (never calls `seekToLiveEdge()` on VOD media
+ *   or on non-DVR PAUSE, and never fabricates `seekTo(pos)` on non-DVR live streams).
+ * - Corrects both playing and paused VOD drift with anti-thrashing seek cooldowns and resets
+ *   temporary speed (`0.95x`/`1.05x`) back to the host's base playbackSpeed on convergence/exit.
+ * - Guards against stale/cross-room commands and cancels pending work on room/account change.
  * - Resolves guest channels strictly from the guest's own local playlist without ever touching URLs.
  */
 class WatchPartyPlayerCoordinator(
@@ -822,6 +854,17 @@ class WatchPartyPlayerCoordinator(
     private val suppressionWindowMs: Long = DEFAULT_SUPPRESSION_WINDOW_MS,
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
+    private data class DeferredSyncEntry(
+        val roomId: String,
+        val contentId: String,
+        val alternateContentId: String,
+        val targetChannelKey: String,
+        val commandSequence: Long,
+        val minMediaGeneration: Long,
+        val requireContentMatch: Boolean,
+        val decision: WatchPartySyncDecision
+    )
+
     private val coalescer = WatchPartyCommandCoalescer(
         scope = scope,
         windowMs = coalesceWindowMs,
@@ -853,10 +896,15 @@ class WatchPartyPlayerCoordinator(
     @Volatile
     private var temporarySpeedActive: Boolean = false
 
-    private var deferredDecision: WatchPartySyncDecision? = null
-    private var deferredRoomId: String? = null
+    @Volatile
+    private var activeHostChannel: Channel? = null
+
+    private var deferredEntry: DeferredSyncEntry? = null
     private var lastReportedContentKey: String? = null
     private var lastProcessedResyncTrigger: Long = 0L
+    private var lastPeriodicSeekAtMs: Long = 0L
+    private var lastSubmittedHostContentId: String? = null
+    private var lastCorrectedContentKey: String? = null
 
     fun attachPlayerTarget(target: WatchPartyPlayerTarget?) {
         playerTarget = target
@@ -882,18 +930,21 @@ class WatchPartyPlayerCoordinator(
 
     fun isTemporarySpeedActive(): Boolean = temporarySpeedActive
 
-    fun hasDeferredDecision(): Boolean = deferredDecision != null
+    fun hasDeferredDecision(): Boolean = deferredEntry != null
 
     /**
-     * Must be invoked whenever `WatchPartyUiState.activeRoomId` changes (including exit to `null`).
+     * Must be invoked whenever `WatchPartyUiState.activeRoomId` changes (including exit to `null`
+     * or account switch).
      */
     fun onActiveRoomChanged(newRoomId: String?) {
         if (boundRoomId == newRoomId) return
         coalescer.clear()
-        deferredDecision = null
-        deferredRoomId = null
+        deferredEntry = null
         lastReportedContentKey = null
         lastProcessedResyncTrigger = 0L
+        lastPeriodicSeekAtMs = 0L
+        lastSubmittedHostContentId = null
+        lastCorrectedContentKey = null
 
         if (temporarySpeedActive) {
             val target = playerTarget
@@ -909,40 +960,97 @@ class WatchPartyPlayerCoordinator(
 
     fun dispose() {
         onActiveRoomChanged(null)
+        activeHostChannel = null
         playerTarget = null
     }
 
     /**
-     * Captures real player telemetry for `createRoom` when the host is already playing [channel].
+     * Resolves verified initial content descriptor and player telemetry for `createRoom`
+     * (and unified host channel-change classification).
+     *
+     * Guarantees:
+     * - Verifies that live player telemetry genuinely belongs to [channel] before using it.
+     * - Prefers verified ready ExoPlayer timeline (`isReady && isTimelineReady`) over static
+     *   category/URL heuristics.
+     * - Never leaks stale position or media type from a previously playing channel or an unready
+     *   player into a newly created room.
      */
-    fun captureHostInitialTelemetry(channel: Channel): WatchPartyPlayerTelemetry {
-        val descriptor = WatchPartyContentDescriptor.fromChannel(channel)
+    fun resolveHostCreateRoomParams(channel: Channel): WatchPartyHostCreateRoomParams {
+        activeHostChannel = channel
+        val channelKey = channelKeyFor(channel)
         val target = playerTarget
-        if (target != null) {
-            val liveTelemetry = target.readTelemetry()
-            if (liveTelemetry.activeContentId.isBlank() ||
-                liveTelemetry.activeContentId == descriptor.contentId
-            ) {
-                return liveTelemetry.copy(
-                    positionMs = liveTelemetry.positionMs.coerceAtLeast(0L),
-                    liveOffsetMs = liveTelemetry.liveOffsetMs.coerceAtLeast(0L),
-                    playbackSpeed = WatchPartySyncEngine.clampPlaybackSpeed(liveTelemetry.playbackSpeed),
-                    activeContentId = descriptor.contentId
-                )
-            }
+        val liveTelemetry = target?.readTelemetry()
+        val belongsToChannel = liveTelemetry != null && telemetryMatchesChannel(channel, liveTelemetry)
+        val isVerifiedReady = belongsToChannel &&
+            liveTelemetry!!.isReady &&
+            liveTelemetry.isTimelineReady
+
+        if (isVerifiedReady) {
+            val effectiveType = WatchPartyContentDescriptor.resolveEffectiveContentType(
+                channel = channel,
+                telemetry = liveTelemetry
+            )
+            val descriptor = WatchPartyContentDescriptor.fromChannel(channel, effectiveType)
+            val alternateId = WatchPartyContentDescriptor.alternateContentIdFor(channel, effectiveType)
+            val isLive = effectiveType == WatchPartyContentType.LIVE_TV
+            val verifiedTelemetry = liveTelemetry.copy(
+                positionMs = liveTelemetry.positionMs.coerceAtLeast(0L),
+                durationMs = liveTelemetry.durationMs.coerceAtLeast(0L),
+                isLive = isLive,
+                liveOffsetMs = if (isLive) liveTelemetry.liveOffsetMs.coerceAtLeast(0L) else 0L,
+                playbackSpeed = WatchPartySyncEngine.clampPlaybackSpeed(liveTelemetry.playbackSpeed),
+                activeContentId = descriptor.contentId,
+                alternateContentId = alternateId,
+                activeChannelKey = channelKey,
+                activeTvgId = descriptor.tvgId,
+                activeCategoryHint = descriptor.categoryHint
+            )
+            return WatchPartyHostCreateRoomParams(
+                descriptor = descriptor,
+                telemetry = verifiedTelemetry
+            )
         }
-        val isLive = descriptor.contentType == WatchPartyContentType.LIVE_TV
-        return WatchPartyPlayerTelemetry(
+
+        val inferredType = WatchPartyContentDescriptor.inferContentType(channel)
+        val descriptor = WatchPartyContentDescriptor.fromChannel(channel, inferredType)
+        val alternateId = WatchPartyContentDescriptor.alternateContentIdFor(channel, inferredType)
+        val isLive = inferredType == WatchPartyContentType.LIVE_TV
+        val safePlaying = if (belongsToChannel) liveTelemetry!!.isPlaying else true
+        val safeSpeed = if (belongsToChannel) {
+            WatchPartySyncEngine.clampPlaybackSpeed(liveTelemetry!!.playbackSpeed)
+        } else {
+            1.0f
+        }
+        val fallbackTelemetry = WatchPartyPlayerTelemetry(
             positionMs = 0L,
             durationMs = 0L,
-            isPlaying = true,
+            isPlaying = safePlaying,
             isLive = isLive,
             isDvrSupported = false,
             liveOffsetMs = 0L,
-            playbackSpeed = 1.0f,
-            activeContentId = descriptor.contentId
+            playbackSpeed = safeSpeed,
+            activeContentId = descriptor.contentId,
+            isReady = false,
+            isTimelineReady = false,
+            isBuffering = belongsToChannel && liveTelemetry!!.isBuffering,
+            isSeekable = !isLive,
+            mediaGeneration = if (belongsToChannel) liveTelemetry!!.mediaGeneration else 0L,
+            activeChannelKey = channelKey,
+            alternateContentId = alternateId,
+            activeTvgId = descriptor.tvgId,
+            activeCategoryHint = descriptor.categoryHint
+        )
+        return WatchPartyHostCreateRoomParams(
+            descriptor = descriptor,
+            telemetry = fallbackTelemetry
         )
     }
+
+    /**
+     * Captures verified player telemetry for `createRoom` when the host is already playing [channel].
+     */
+    fun captureHostInitialTelemetry(channel: Channel): WatchPartyPlayerTelemetry =
+        resolveHostCreateRoomParams(channel).telemetry
 
     fun shouldBlockGuestPlaybackControl(): Boolean {
         val state = stateProvider()
@@ -973,7 +1081,11 @@ class WatchPartyPlayerCoordinator(
         if (!state.isHost || state.isRoomClosing || state.hostPremiumExpired) return
 
         val telemetry = playerTarget?.readTelemetry()
-        val isLive = telemetry?.isLive ?: (state.room?.parsedContentType == WatchPartyContentType.LIVE_TV)
+        val isLive = when {
+            telemetry != null && WatchPartySyncEngine.isTelemetryVerifiedVod(telemetry) -> false
+            telemetry != null && WatchPartySyncEngine.isTelemetryVerifiedLive(telemetry) -> true
+            else -> (state.playbackState?.contentType ?: state.room?.parsedContentType) == WatchPartyContentType.LIVE_TV
+        }
         val positionMs = (overridePositionMs ?: telemetry?.positionMs ?: 0L).coerceAtLeast(0L)
         val isPlaying = overrideIsPlaying ?: telemetry?.isPlaying ?: (action != WatchPartyPlaybackAction.PAUSE)
         val speed = WatchPartySyncEngine.clampPlaybackSpeed(
@@ -1006,19 +1118,32 @@ class WatchPartyPlayerCoordinator(
 
     /**
      * Called when the host switches to a different channel/VOD while in an active room.
+     * Uses the exact same telemetry-first classification as `createRoom` and handles rapid
+     * `A -> B -> A` switches cleanly.
      */
     fun onHostChannelChanged(channel: Channel) {
+        activeHostChannel = channel
         if (isSuppressingLocalEvents()) return
         val state = stateProvider()
         val roomId = state.activeRoomId ?: return
         if (!state.isHost || state.isRoomClosing || state.hostPremiumExpired) return
 
-        val descriptor = WatchPartyContentDescriptor.fromChannel(channel)
+        val params = resolveHostCreateRoomParams(channel)
+        val descriptor = params.descriptor
+        val telemetry = params.telemetry
         val currentRoomContentId = state.playbackState?.contentId?.ifBlank { state.room?.contentId }
             ?: state.room?.contentId.orEmpty()
-        if (currentRoomContentId == descriptor.contentId) return
+        val effectiveKnownContentId = lastSubmittedHostContentId ?: currentRoomContentId
+        if (effectiveKnownContentId == descriptor.contentId) return
 
-        val telemetry = captureHostInitialTelemetry(channel)
+        // If this channel switch is also correcting a misclassified type for the same channel,
+        // mark the correction key so onMediaReady() will never emit a duplicate CONTENT_CHANGE.
+        val isCrossTypeSelfCorrection = currentRoomContentId == telemetry.alternateContentId
+        if (isCrossTypeSelfCorrection && telemetry.isReady && telemetry.isTimelineReady) {
+            lastCorrectedContentKey = "$roomId:${channelKeyFor(channel)}:${descriptor.contentType.wireValue}"
+        }
+
+        lastSubmittedHostContentId = descriptor.contentId
         coalescer.submit(
             WatchPartyPendingHostCommand(
                 roomId = roomId,
@@ -1026,7 +1151,7 @@ class WatchPartyPlayerCoordinator(
                 playbackPositionMs = telemetry.positionMs,
                 isPlaying = telemetry.isPlaying,
                 playbackSpeed = telemetry.playbackSpeed,
-                liveOffsetMs = if (telemetry.isLive) telemetry.liveOffsetMs else 0L,
+                liveOffsetMs = if (descriptor.contentType == WatchPartyContentType.LIVE_TV) telemetry.liveOffsetMs else 0L,
                 content = descriptor,
                 sourceContentId = descriptor.contentId
             )
@@ -1053,7 +1178,11 @@ class WatchPartyPlayerCoordinator(
             }
         }
         val telemetry = target?.readTelemetry()
-        val isLive = telemetry?.isLive ?: (state.room?.parsedContentType == WatchPartyContentType.LIVE_TV)
+        val isLive = when {
+            telemetry != null && WatchPartySyncEngine.isTelemetryVerifiedVod(telemetry) -> false
+            telemetry != null && WatchPartySyncEngine.isTelemetryVerifiedLive(telemetry) -> true
+            else -> (state.playbackState?.contentType ?: state.room?.parsedContentType) == WatchPartyContentType.LIVE_TV
+        }
         val positionMs = (telemetry?.positionMs ?: state.playbackState?.playbackPosition ?: 0L)
             .coerceAtLeast(0L)
         val liveOffsetMs = if (isLive) {
@@ -1089,6 +1218,7 @@ class WatchPartyPlayerCoordinator(
         onActiveRoomChanged(state.activeRoomId)
         if (state.isRoomClosing || state.hostPremiumExpired) {
             coalescer.clear()
+            deferredEntry = null
         }
         val roomId = state.activeRoomId ?: return
         if (state.isRoomClosing) return
@@ -1096,6 +1226,10 @@ class WatchPartyPlayerCoordinator(
 
         // Strict roomId guard: reject stale cross-room state
         if (incoming.roomId.isNotBlank() && incoming.roomId != roomId) return
+
+        if (state.isHost && lastSubmittedHostContentId == incoming.contentId) {
+            lastSubmittedHostContentId = null
+        }
 
         val resyncRequested = state.resyncTriggerCount != lastProcessedResyncTrigger
         if (resyncRequested) {
@@ -1105,6 +1239,43 @@ class WatchPartyPlayerCoordinator(
 
         val target = playerTarget
         val nowMs = clockMs()
+
+        // If a deferred channel switch is waiting for the NEW media generation to finish loading,
+        // keep the generation barrier intact for commands targeting the SAME new content (updating
+        // its sequence so the latest RTDB state applies on ready), and invalidate it only if the
+        // host switched to a different content or the room changed.
+        val pending = deferredEntry
+        if (pending != null) {
+            if (pending.roomId != roomId) {
+                deferredEntry = null
+            } else if (pending.minMediaGeneration > 0L) {
+                val currentTelemetry = target?.readTelemetry()
+                val stillWaitingForNewGeneration = currentTelemetry == null ||
+                    !currentTelemetry.isReady ||
+                    !currentTelemetry.isTimelineReady ||
+                    currentTelemetry.mediaGeneration < pending.minMediaGeneration
+                if (stillWaitingForNewGeneration) {
+                    val samePendingContent = incoming.contentId.isBlank() ||
+                        incoming.contentId == pending.contentId ||
+                        (pending.alternateContentId.isNotBlank() && incoming.contentId == pending.alternateContentId)
+                    if (samePendingContent) {
+                        if (incoming.commandSequence >= pending.commandSequence) {
+                            deferredEntry = pending.copy(commandSequence = incoming.commandSequence)
+                        }
+                        return
+                    } else {
+                        // Host switched to yet another channel while previous channel was still loading!
+                        deferredEntry = null
+                    }
+                } else {
+                    // New generation already arrived; stale deferred entry can be replaced by fresh evaluation.
+                    deferredEntry = null
+                }
+            } else if (incoming.commandSequence > pending.commandSequence) {
+                // Same-media buffering defer superseded by a newer RTDB command.
+                deferredEntry = null
+            }
+        }
 
         // Guest has no active player open yet -> resolve local channel from descriptor first
         if (!state.isHost && (target == null || target.readTelemetry().activeContentId.isBlank())) {
@@ -1154,8 +1325,9 @@ class WatchPartyPlayerCoordinator(
 
     /**
      * Called inside `PlayerView`'s existing periodic telemetry loop ONLY when this device is
-     * an active guest. Keeps VOD temporary catch-up/slow-down speed converged back to 1.0x
-     * and recovers from local buffering stalls without creating a second polling loop.
+     * an active guest. Keeps VOD temporary catch-up/slow-down speed converged back to the host's
+     * base `playbackSpeed`, aligns paused VOD drift, and recovers from local buffering stalls
+     * with anti-thrashing cooldowns.
      */
     fun onPeriodicGuestTelemetryTick() {
         val state = stateProvider()
@@ -1168,39 +1340,57 @@ class WatchPartyPlayerCoordinator(
         if (isSuppressingLocalEvents()) return
         if (!target.isMediaReadyForSeek()) return
 
-        // If a deferred decision is still waiting and player is now ready, apply it first.
-        if (deferredDecision != null && deferredRoomId == roomId) {
+        // If a deferred decision is still waiting and player is now ready, try applying it first.
+        if (deferredEntry != null && deferredEntry?.roomId == roomId) {
             onMediaReady()
             return
         }
 
         val telemetry = target.readTelemetry()
+        if (!telemetry.isReady || !telemetry.isTimelineReady) return
+
         if (incoming.contentId.isNotBlank() &&
             telemetry.activeContentId.isNotBlank() &&
-            incoming.contentId != telemetry.activeContentId
+            !WatchPartySyncEngine.isSameContent(incoming, telemetry)
         ) {
             onPlaybackStateUpdated()
             return
         }
 
-        if (incoming.contentType != WatchPartyContentType.VOD || telemetry.isLive) {
+        val isVodSession = WatchPartySyncEngine.isTelemetryVerifiedVod(telemetry) ||
+            (incoming.contentType == WatchPartyContentType.VOD &&
+                !WatchPartySyncEngine.isTelemetryVerifiedLive(telemetry))
+        if (!isVodSession) {
             return
         }
 
+        val nowMs = clockMs()
         val baseSpeed = WatchPartySyncEngine.clampPlaybackSpeed(incoming.playbackSpeed)
         val projectedMs = WatchPartySyncEngine.computeProjectedVodPositionMs(
             state = incoming,
             serverTimeOffsetMs = state.serverTimeOffsetMs,
-            nowClientMs = clockMs(),
+            nowClientMs = nowMs,
             mediaDurationMs = telemetry.durationMs
         )
         val driftMs = projectedMs - telemetry.positionMs
         val absDriftMs = abs(driftMs)
 
+        // Paused VOD: ensure paused, reset speed to baseSpeed, and correct position drift > deadband.
         if (!incoming.isPlaying) {
-            if (temporarySpeedActive || abs(target.getCurrentPlaybackSpeed() - baseSpeed) > 0.01f) {
+            val speedNeedsReset = temporarySpeedActive ||
+                abs(target.getCurrentPlaybackSpeed() - baseSpeed) > 0.01f
+            if (absDriftMs > WatchPartySyncEngine.DEADBAND_MS && canRunPeriodicHardSeek(nowMs)) {
                 runWithFeedbackSuppression {
                     target.setPlaybackSpeed(baseSpeed)
+                    target.seekTo(projectedMs)
+                    target.pause()
+                }
+                lastPeriodicSeekAtMs = nowMs
+                temporarySpeedActive = false
+            } else if (telemetry.isPlaying || speedNeedsReset) {
+                runWithFeedbackSuppression {
+                    if (speedNeedsReset) target.setPlaybackSpeed(baseSpeed)
+                    if (telemetry.isPlaying) target.pause()
                 }
                 temporarySpeedActive = false
             }
@@ -1209,20 +1399,26 @@ class WatchPartyPlayerCoordinator(
 
         when {
             absDriftMs <= WatchPartySyncEngine.DEADBAND_MS -> {
-                if (temporarySpeedActive || abs(target.getCurrentPlaybackSpeed() - baseSpeed) > 0.01f) {
+                val speedNeedsReset = temporarySpeedActive ||
+                    abs(target.getCurrentPlaybackSpeed() - baseSpeed) > 0.01f
+                if (speedNeedsReset || !telemetry.isPlaying) {
                     runWithFeedbackSuppression {
-                        target.setPlaybackSpeed(baseSpeed)
+                        if (speedNeedsReset) target.setPlaybackSpeed(baseSpeed)
+                        if (!telemetry.isPlaying) target.play()
                     }
                     temporarySpeedActive = false
                 }
             }
             absDriftMs > WatchPartySyncEngine.HARD_SEEK_THRESHOLD_MS -> {
-                runWithFeedbackSuppression {
-                    target.setPlaybackSpeed(baseSpeed)
-                    target.seekTo(projectedMs)
-                    target.play()
+                if (!telemetry.isBuffering && canRunPeriodicHardSeek(nowMs)) {
+                    runWithFeedbackSuppression {
+                        target.setPlaybackSpeed(baseSpeed)
+                        target.seekTo(projectedMs)
+                        target.play()
+                    }
+                    lastPeriodicSeekAtMs = nowMs
+                    temporarySpeedActive = false
                 }
-                temporarySpeedActive = false
             }
             else -> {
                 val multiplier = if (driftMs > 0L) {
@@ -1231,7 +1427,10 @@ class WatchPartyPlayerCoordinator(
                     WatchPartySyncEngine.SPEED_SLOW_DOWN_MULTIPLIER
                 }
                 val targetNudge = WatchPartySyncEngine.clampPlaybackSpeed(baseSpeed * multiplier)
-                if (!temporarySpeedActive || abs(target.getCurrentPlaybackSpeed() - targetNudge) > 0.01f) {
+                if (!temporarySpeedActive ||
+                    abs(target.getCurrentPlaybackSpeed() - targetNudge) > 0.01f ||
+                    !telemetry.isPlaying
+                ) {
                     runWithFeedbackSuppression {
                         target.setPlaybackSpeed(targetNudge)
                         if (!telemetry.isPlaying) target.play()
@@ -1245,32 +1444,69 @@ class WatchPartyPlayerCoordinator(
     /**
      * Called inside `PlayerView`'s existing `Player.Listener.onPlaybackStateChanged` when
      * `STATE_READY` is reached and the timeline is non-empty.
+     *
+     * - For the **host**: performs at most ONE correcting `CONTENT_CHANGE` if verified ready
+     *   ExoPlayer timeline contradicts the room's static/pre-ready `contentType`.
+     * - For a **guest**: verifies `roomId`, `mediaGeneration`, and target channel/content
+     *   identity before consuming a deferred decision, then applies the latest valid RTDB state.
      */
     fun onMediaReady() {
         val state = stateProvider()
         val roomId = state.activeRoomId ?: return
         if (state.isRoomClosing) return
-        val pending = deferredDecision ?: return
-        if (deferredRoomId != roomId) {
-            deferredDecision = null
-            deferredRoomId = null
+
+        if (state.isHost) {
+            maybeCorrectHostRoomContentTypeOnReady(state, roomId)
+            return
+        }
+
+        val pending = deferredEntry ?: return
+        if (pending.roomId != roomId) {
+            deferredEntry = null
             return
         }
         val target = playerTarget ?: return
         if (!target.isMediaReadyForSeek()) return
 
-        val incoming = state.playbackState
-        if (incoming != null && incoming.roomId.isNotBlank() && incoming.roomId != roomId) {
-            deferredDecision = null
-            deferredRoomId = null
+        val telemetry = target.readTelemetry()
+        if (!telemetry.isReady || !telemetry.isTimelineReady) return
+
+        // Race barrier #1: reject stale READY events from an earlier mediaLoadGeneration.
+        if (pending.minMediaGeneration > 0L && telemetry.mediaGeneration < pending.minMediaGeneration) {
             return
         }
 
-        deferredDecision = null
-        deferredRoomId = null
+        // Race barrier #2: verify active channel / content identity matches the deferred target.
+        if (pending.targetChannelKey.isNotBlank() &&
+            telemetry.activeChannelKey.isNotBlank() &&
+            telemetry.activeChannelKey != pending.targetChannelKey
+        ) {
+            return
+        }
 
-        val telemetry = target.readTelemetry()
-        val refreshedDecision = refreshDeferredDecision(pending, incoming, state, telemetry)
+        val incoming = state.playbackState
+        if (incoming != null && incoming.roomId.isNotBlank() && incoming.roomId != roomId) {
+            deferredEntry = null
+            return
+        }
+
+        if (pending.requireContentMatch &&
+            pending.contentId.isNotBlank() &&
+            telemetry.activeContentId.isNotBlank()
+        ) {
+            val matchesPending = telemetry.activeContentId == pending.contentId ||
+                (pending.alternateContentId.isNotBlank() && telemetry.activeContentId == pending.alternateContentId) ||
+                (telemetry.alternateContentId.isNotBlank() && telemetry.alternateContentId == pending.contentId)
+            val matchesLatestIncoming = incoming != null &&
+                WatchPartySyncEngine.isSameContent(incoming, telemetry)
+            if (!matchesPending && !matchesLatestIncoming) {
+                return
+            }
+        }
+
+        deferredEntry = null
+
+        val refreshedDecision = refreshDeferredDecision(pending.decision, incoming, state, telemetry)
         applySyncDecision(
             roomId = roomId,
             incoming = incoming,
@@ -1281,6 +1517,63 @@ class WatchPartyPlayerCoordinator(
         )
     }
 
+    private fun maybeCorrectHostRoomContentTypeOnReady(
+        state: WatchPartyUiState,
+        roomId: String
+    ) {
+        if (state.hostPremiumExpired || isSuppressingLocalEvents()) return
+        val hostChannel = activeHostChannel ?: return
+        val target = playerTarget ?: return
+        if (!target.isMediaReadyForSeek()) return
+
+        val telemetry = target.readTelemetry()
+        if (!telemetry.isReady || !telemetry.isTimelineReady) return
+        if (!telemetryMatchesChannel(hostChannel, telemetry)) return
+
+        val verifiedType = WatchPartyContentDescriptor.resolveEffectiveContentType(
+            channel = hostChannel,
+            telemetry = telemetry
+        )
+        val roomContentType = state.playbackState?.contentType
+            ?: state.room?.parsedContentType
+            ?: return
+        if (verifiedType == roomContentType) return
+
+        // Ensure the room currently refers to this same channel (not a different queued channel).
+        val roomContentId = state.playbackState?.contentId?.ifBlank { state.room?.contentId }
+            ?: state.room?.contentId.orEmpty()
+        val expectedAlternateId = WatchPartyContentDescriptor.alternateContentIdFor(hostChannel, verifiedType)
+        val expectedVerifiedDesc = WatchPartyContentDescriptor.fromChannel(hostChannel, verifiedType)
+        if (roomContentId.isNotBlank() &&
+            roomContentId != expectedAlternateId &&
+            roomContentId != expectedVerifiedDesc.contentId
+        ) {
+            return
+        }
+
+        val correctionKey = "$roomId:${channelKeyFor(hostChannel)}:${verifiedType.wireValue}"
+        if (lastCorrectedContentKey == correctionKey) return
+        lastCorrectedContentKey = correctionKey
+
+        lastSubmittedHostContentId = expectedVerifiedDesc.contentId
+        coalescer.submit(
+            WatchPartyPendingHostCommand(
+                roomId = roomId,
+                action = WatchPartyPlaybackAction.CONTENT_CHANGE,
+                playbackPositionMs = telemetry.positionMs.coerceAtLeast(0L),
+                isPlaying = telemetry.isPlaying,
+                playbackSpeed = WatchPartySyncEngine.clampPlaybackSpeed(telemetry.playbackSpeed),
+                liveOffsetMs = if (verifiedType == WatchPartyContentType.LIVE_TV) {
+                    telemetry.liveOffsetMs.coerceAtLeast(0L)
+                } else {
+                    0L
+                },
+                content = expectedVerifiedDesc,
+                sourceContentId = expectedVerifiedDesc.contentId
+            )
+        )
+    }
+
     private fun refreshDeferredDecision(
         pending: WatchPartySyncDecision,
         incoming: WatchPartyPlaybackState?,
@@ -1288,9 +1581,31 @@ class WatchPartyPlayerCoordinator(
         telemetry: WatchPartyPlayerTelemetry
     ): WatchPartySyncDecision {
         if (incoming == null) return pending
+        val effectiveSeq = maxOf(pending.sequence, incoming.commandSequence)
+        val baseSpeed = WatchPartySyncEngine.clampPlaybackSpeed(incoming.playbackSpeed)
+
+        // If the now-ready media is verified VOD, ALWAYS align using projected VOD position
+        // (even if a legacy/misclassified room originally deferred SyncLiveEdge!).
+        if (WatchPartySyncEngine.isTelemetryVerifiedVod(telemetry)) {
+            val projected = WatchPartySyncEngine.computeProjectedVodPositionMs(
+                state = incoming,
+                serverTimeOffsetMs = state.serverTimeOffsetMs,
+                nowClientMs = clockMs(),
+                mediaDurationMs = telemetry.durationMs
+            )
+            return WatchPartySyncDecision.HardSeek(
+                sequence = effectiveSeq,
+                targetPositionMs = projected,
+                shouldPlay = incoming.isPlaying,
+                playbackSpeed = baseSpeed,
+                driftMs = projected - telemetry.positionMs,
+                reason = "ready_vod_align"
+            )
+        }
+
         if (pending is WatchPartySyncDecision.HardSeek &&
             incoming.contentType == WatchPartyContentType.VOD &&
-            !telemetry.isLive
+            !WatchPartySyncEngine.isTelemetryVerifiedLive(telemetry)
         ) {
             val projected = WatchPartySyncEngine.computeProjectedVodPositionMs(
                 state = incoming,
@@ -1299,20 +1614,37 @@ class WatchPartyPlayerCoordinator(
                 mediaDurationMs = telemetry.durationMs
             )
             return pending.copy(
+                sequence = effectiveSeq,
                 targetPositionMs = projected,
                 shouldPlay = incoming.isPlaying,
-                playbackSpeed = WatchPartySyncEngine.clampPlaybackSpeed(incoming.playbackSpeed)
+                playbackSpeed = baseSpeed
             )
         }
+
         if (pending is WatchPartySyncDecision.SyncLiveEdge) {
+            if (!telemetry.isDvrSupported && !incoming.isPlaying) {
+                return WatchPartySyncDecision.ApplyState(
+                    sequence = effectiveSeq,
+                    shouldPlay = false,
+                    playbackSpeed = 1.0f,
+                    targetPositionMs = null
+                )
+            }
+            val targetLiveOffset = if (telemetry.isDvrSupported) {
+                incoming.liveOffset.coerceAtLeast(0L)
+            } else {
+                0L
+            }
             return pending.copy(
+                sequence = effectiveSeq,
                 shouldPlay = incoming.isPlaying,
                 supportsDvr = telemetry.isDvrSupported,
-                targetLiveOffsetMs = if (telemetry.isDvrSupported) incoming.liveOffset.coerceAtLeast(0L) else 0L,
-                useLiveEdge = !telemetry.isDvrSupported ||
-                    incoming.liveOffset.coerceAtLeast(0L) <= WatchPartySyncEngine.LIVE_DRIFT_SEEK_THRESHOLD_MS
+                targetLiveOffsetMs = targetLiveOffset,
+                useLiveEdge = incoming.isPlaying && (!telemetry.isDvrSupported ||
+                    targetLiveOffset <= WatchPartySyncEngine.LIVE_DRIFT_SEEK_THRESHOLD_MS)
             )
         }
+
         return pending
     }
 
@@ -1339,13 +1671,24 @@ class WatchPartyPlayerCoordinator(
 
             is WatchPartySyncDecision.ApplyState -> {
                 if (decision.targetPositionMs != null && !target.isMediaReadyForSeek()) {
-                    deferDecision(roomId, decision)
+                    deferDecision(
+                        roomId = roomId,
+                        decision = decision,
+                        contentId = incoming?.contentId ?: telemetry.activeContentId,
+                        alternateContentId = telemetry.alternateContentId,
+                        targetChannelKey = telemetry.activeChannelKey,
+                        minMediaGeneration = 0L,
+                        requireContentMatch = false
+                    )
                     return
                 }
                 runWithFeedbackSuppression {
                     target.setPlaybackSpeed(decision.playbackSpeed)
                     decision.targetPositionMs?.let { target.seekTo(it) }
                     if (decision.shouldPlay) target.play() else target.pause()
+                }
+                if (decision.targetPositionMs != null) {
+                    lastPeriodicSeekAtMs = clockMs()
                 }
                 temporarySpeedActive = false
                 onConsumeDecision(decision.sequence)
@@ -1362,7 +1705,15 @@ class WatchPartyPlayerCoordinator(
 
             is WatchPartySyncDecision.HardSeek -> {
                 if (!target.isMediaReadyForSeek()) {
-                    deferDecision(roomId, decision)
+                    deferDecision(
+                        roomId = roomId,
+                        decision = decision,
+                        contentId = incoming?.contentId ?: telemetry.activeContentId,
+                        alternateContentId = telemetry.alternateContentId,
+                        targetChannelKey = telemetry.activeChannelKey,
+                        minMediaGeneration = 0L,
+                        requireContentMatch = false
+                    )
                     return
                 }
                 runWithFeedbackSuppression {
@@ -1370,25 +1721,61 @@ class WatchPartyPlayerCoordinator(
                     target.seekTo(decision.targetPositionMs)
                     if (decision.shouldPlay) target.play() else target.pause()
                 }
+                lastPeriodicSeekAtMs = clockMs()
                 temporarySpeedActive = false
                 onConsumeDecision(decision.sequence)
             }
 
             is WatchPartySyncDecision.SyncLiveEdge -> {
                 if (!target.isMediaReadyForSeek()) {
-                    deferDecision(roomId, decision)
+                    deferDecision(
+                        roomId = roomId,
+                        decision = decision,
+                        contentId = incoming?.contentId ?: telemetry.activeContentId,
+                        alternateContentId = telemetry.alternateContentId,
+                        targetChannelKey = telemetry.activeChannelKey,
+                        minMediaGeneration = 0L,
+                        requireContentMatch = false
+                    )
                     return
                 }
+                // HARD SAFETY GUARD: NEVER execute seekToLiveEdge() on verified VOD media!
+                if (WatchPartySyncEngine.isTelemetryVerifiedVod(telemetry)) {
+                    val state = stateProvider()
+                    val baseSpeed = WatchPartySyncEngine.clampPlaybackSpeed(incoming?.playbackSpeed ?: 1.0f)
+                    val projected = if (incoming != null) {
+                        WatchPartySyncEngine.computeProjectedVodPositionMs(
+                            state = incoming,
+                            serverTimeOffsetMs = state.serverTimeOffsetMs,
+                            nowClientMs = clockMs(),
+                            mediaDurationMs = telemetry.durationMs
+                        )
+                    } else {
+                        null
+                    }
+                    runWithFeedbackSuppression {
+                        target.setPlaybackSpeed(baseSpeed)
+                        if (projected != null && abs(projected - telemetry.positionMs) > WatchPartySyncEngine.DEADBAND_MS) {
+                            target.seekTo(projected)
+                            lastPeriodicSeekAtMs = clockMs()
+                        }
+                        if (decision.shouldPlay) target.play() else target.pause()
+                    }
+                    temporarySpeedActive = false
+                    onConsumeDecision(decision.sequence)
+                    return
+                }
+
                 runWithFeedbackSuppression {
                     target.setPlaybackSpeed(1.0f)
                     if (!decision.supportsDvr) {
-                        // Honest non-DVR Live TV: NEVER fabricate a seekTo(positionMs)
-                        if (decision.useLiveEdge) {
+                        // Honest non-DVR Live TV: NEVER fabricate seekTo(pos) and NEVER jump to live edge on PAUSE
+                        if (decision.shouldPlay && decision.useLiveEdge) {
                             target.seekToLiveEdge()
                         }
-                    } else if (decision.useLiveEdge) {
+                    } else if (decision.shouldPlay && decision.useLiveEdge) {
                         target.seekToLiveEdge()
-                    } else {
+                    } else if (decision.targetLiveOffsetMs > WatchPartySyncEngine.LIVE_DRIFT_SEEK_THRESHOLD_MS) {
                         val liveEdgePositionMs = (telemetry.positionMs + telemetry.liveOffsetMs)
                             .coerceAtLeast(0L)
                         val dvrTargetMs = (liveEdgePositionMs - decision.targetLiveOffsetMs)
@@ -1426,8 +1813,12 @@ class WatchPartyPlayerCoordinator(
         when (matchResult) {
             is WatchPartyContentMatchResult.Matched -> {
                 lastReportedContentKey = contentKey
+                val matchedChannel = matchResult.channel
+                val matchedInferredType = WatchPartyContentDescriptor.inferContentType(matchedChannel)
+                val expectVodAfterLoad = decision.descriptor.contentType == WatchPartyContentType.VOD ||
+                    matchedInferredType == WatchPartyContentType.VOD
                 val postLoadDecision: WatchPartySyncDecision =
-                    if (decision.descriptor.contentType == WatchPartyContentType.VOD) {
+                    if (expectVodAfterLoad) {
                         WatchPartySyncDecision.HardSeek(
                             sequence = decision.sequence,
                             targetPositionMs = decision.targetPositionMs,
@@ -1441,14 +1832,29 @@ class WatchPartyPlayerCoordinator(
                             sequence = decision.sequence,
                             shouldPlay = decision.shouldPlay,
                             targetLiveOffsetMs = decision.liveOffsetMs,
-                            useLiveEdge = decision.liveOffsetMs <= WatchPartySyncEngine.LIVE_DRIFT_SEEK_THRESHOLD_MS,
+                            useLiveEdge = decision.shouldPlay &&
+                                decision.liveOffsetMs <= WatchPartySyncEngine.LIVE_DRIFT_SEEK_THRESHOLD_MS,
                             supportsDvr = false
                         )
                     }
-                deferDecision(roomId, postLoadDecision)
+                val currentGen = playerTarget?.readTelemetry()?.mediaGeneration ?: 0L
+                val minNextGen = if (currentGen > 0L) currentGen + 1L else 0L
+                val altId = WatchPartyContentDescriptor.alternateContentIdFor(
+                    channel = matchedChannel,
+                    primaryType = decision.descriptor.contentType
+                )
+                deferDecision(
+                    roomId = roomId,
+                    decision = postLoadDecision,
+                    contentId = decision.descriptor.contentId,
+                    alternateContentId = altId,
+                    targetChannelKey = channelKeyFor(matchedChannel),
+                    minMediaGeneration = minNextGen,
+                    requireContentMatch = true
+                )
                 runWithFeedbackSuppression {
                     onOpenLocalChannel(
-                        matchResult.channel,
+                        matchedChannel,
                         decision.targetPositionMs,
                         decision.shouldPlay
                     )
@@ -1476,9 +1882,56 @@ class WatchPartyPlayerCoordinator(
         }
     }
 
-    private fun deferDecision(roomId: String, decision: WatchPartySyncDecision) {
-        deferredRoomId = roomId
-        deferredDecision = decision
+    private fun deferDecision(
+        roomId: String,
+        decision: WatchPartySyncDecision,
+        contentId: String,
+        alternateContentId: String,
+        targetChannelKey: String,
+        minMediaGeneration: Long,
+        requireContentMatch: Boolean
+    ) {
+        deferredEntry = DeferredSyncEntry(
+            roomId = roomId,
+            contentId = contentId,
+            alternateContentId = alternateContentId,
+            targetChannelKey = targetChannelKey,
+            commandSequence = decision.sequence,
+            minMediaGeneration = minMediaGeneration,
+            requireContentMatch = requireContentMatch,
+            decision = decision
+        )
+    }
+
+    private fun canRunPeriodicHardSeek(nowMs: Long): Boolean {
+        return lastPeriodicSeekAtMs == 0L || (nowMs - lastPeriodicSeekAtMs) >= PERIODIC_HARD_SEEK_COOLDOWN_MS
+    }
+
+    private fun channelKeyFor(channel: Channel): String {
+        return if (channel.id > 0L) {
+            "ch:${channel.id}"
+        } else {
+            "meta:${channel.tvgId?.trim().orEmpty()}:${WatchPartyContentDescriptor.normalizeTitle(channel.name)}"
+        }
+    }
+
+    private fun telemetryMatchesChannel(
+        channel: Channel,
+        telemetry: WatchPartyPlayerTelemetry
+    ): Boolean {
+        if (telemetry.activeChannelKey.isNotBlank()) {
+            return telemetry.activeChannelKey == channelKeyFor(channel)
+        }
+        if (telemetry.activeContentId.isNotBlank()) {
+            val vodDesc = WatchPartyContentDescriptor.fromChannel(channel, WatchPartyContentType.VOD)
+            val liveDesc = WatchPartyContentDescriptor.fromChannel(channel, WatchPartyContentType.LIVE_TV)
+            return telemetry.activeContentId == vodDesc.contentId ||
+                telemetry.activeContentId == liveDesc.contentId ||
+                (telemetry.alternateContentId.isNotBlank() &&
+                    (telemetry.alternateContentId == vodDesc.contentId ||
+                        telemetry.alternateContentId == liveDesc.contentId))
+        }
+        return true
     }
 
     private inline fun runWithFeedbackSuppression(block: () -> Unit) {
@@ -1493,6 +1946,7 @@ class WatchPartyPlayerCoordinator(
 
     companion object {
         const val DEFAULT_SUPPRESSION_WINDOW_MS = 600L
+        const val PERIODIC_HARD_SEEK_COOLDOWN_MS = 2_500L
     }
 }
 
@@ -1548,6 +2002,9 @@ class WatchPartyExoPlayerBridge(
     fun handleGuestControlAttempt(): Boolean = coordinator.handleGuestControlAttempt()
 
     fun isSuppressingLocalEvents(): Boolean = coordinator.isSuppressingLocalEvents()
+
+    fun resolveHostCreateRoomParams(channel: Channel): WatchPartyHostCreateRoomParams =
+        coordinator.resolveHostCreateRoomParams(channel)
 
     fun captureHostInitialTelemetry(channel: Channel): WatchPartyPlayerTelemetry =
         coordinator.captureHostInitialTelemetry(channel)
