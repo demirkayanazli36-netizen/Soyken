@@ -39,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -49,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.ui.theme.SoykenGold
 import com.example.ui.tv.soykenTvFocus
 import java.util.Locale
 
@@ -98,14 +96,14 @@ fun PrivacyPolicyDialog(
             modifier = modifier
                 .fillMaxWidth(0.94f)
                 .padding(vertical = 16.dp)
-                .widthIn(max = 680.dp)
-                .heightIn(min = 360.dp, max = 720.dp)
+                .widthIn(max = 640.dp)
+                .heightIn(min = 320.dp, max = 680.dp)
                 .testTag("privacy_policy_dialog"),
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 0.dp,
             shadowElevation = 16.dp,
-            border = BorderStroke(1.dp, SoykenGold.copy(alpha = 0.48f))
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f))
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Header
@@ -122,45 +120,37 @@ fun PrivacyPolicyDialog(
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(SoykenGold.copy(alpha = 0.16f))
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f))
                                 .border(
                                     1.dp,
-                                    SoykenGold.copy(alpha = 0.55f),
-                                    RoundedCornerShape(12.dp)
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
+                                    RoundedCornerShape(11.dp)
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Shield,
                                 contentDescription = null,
-                                tint = SoykenGold,
-                                modifier = Modifier.size(22.dp)
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = document.dialogTitle,
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.ExtraBold,
-                                    fontSize = 18.sp
-                                ),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("privacy_policy_title")
-                            )
-                            Text(
-                                text = "${document.lastUpdatedLabel}: ${document.lastUpdatedDate}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.testTag("privacy_policy_updated_date")
-                            )
-                        }
+                        Text(
+                            text = document.dialogTitle,
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 18.sp
+                            ),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("privacy_policy_title")
+                        )
                     }
 
                     IconButton(
@@ -197,7 +187,7 @@ fun PrivacyPolicyDialog(
                                 .clip(chipShape)
                                 .background(
                                     if (isSelected) {
-                                        SoykenGold.copy(alpha = 0.22f)
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                                     } else {
                                         MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
                                     }
@@ -205,7 +195,7 @@ fun PrivacyPolicyDialog(
                                 .border(
                                     width = if (isSelected) 1.5.dp else 1.dp,
                                     color = if (isSelected) {
-                                        SoykenGold
+                                        MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
                                     },
@@ -225,7 +215,7 @@ fun PrivacyPolicyDialog(
                                     fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Medium
                                 ),
                                 color = if (isSelected) {
-                                    SoykenGold
+                                    MaterialTheme.colorScheme.primary
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
                                 }
@@ -244,28 +234,28 @@ fun PrivacyPolicyDialog(
                         .verticalScroll(scrollState)
                         .padding(horizontal = 18.dp, vertical = 14.dp)
                         .testTag("privacy_policy_content"),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     // Summary Card
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
-                            .background(SoykenGold.copy(alpha = 0.1f))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
                             .border(
                                 1.dp,
-                                SoykenGold.copy(alpha = 0.38f),
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f),
                                 RoundedCornerShape(14.dp)
                             )
                             .padding(14.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = document.heroSubtitle,
+                            text = document.heroTitle,
                             style = MaterialTheme.typography.labelMedium.copy(
                                 fontWeight = FontWeight.Bold
                             ),
-                            color = SoykenGold
+                            color = MaterialTheme.colorScheme.primary
                         )
                         Text(
                             text = document.introSummary,
@@ -285,33 +275,21 @@ fun PrivacyPolicyDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
 
                 // Footer Action
-                Row(
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 18.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    contentAlignment = Alignment.CenterEnd
                 ) {
-                    Text(
-                        text = PrivacyPolicyContent.CONTACT_EMAIL,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = SoykenGold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 12.dp)
-                            .testTag("privacy_policy_contact_email")
-                    )
-
                     Button(
                         onClick = onDismiss,
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = SoykenGold,
-                            contentColor = Color.Black
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
                         ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
+                            .fillMaxWidth()
                             .height(48.dp)
                             .soykenTvFocus(RoundedCornerShape(12.dp))
                             .testTag("close_privacy_policy_button")
@@ -352,15 +330,19 @@ private fun PrivacyPolicySectionCard(
             Box(
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .background(SoykenGold.copy(alpha = 0.2f))
-                    .border(1.dp, SoykenGold.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f))
+                    .border(
+                        1.dp,
+                        MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                        RoundedCornerShape(8.dp)
+                    )
                     .padding(horizontal = 8.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = section.number,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
-                    color = SoykenGold
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
             Text(
@@ -394,7 +376,7 @@ private fun PrivacyPolicySectionCard(
                                 fontWeight = FontWeight.Bold,
                                 lineHeight = 19.sp
                             ),
-                            color = SoykenGold,
+                            color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(end = 8.dp)
                         )
                         Text(

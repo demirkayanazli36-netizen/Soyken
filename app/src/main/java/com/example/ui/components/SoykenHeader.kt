@@ -59,7 +59,6 @@ import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -89,12 +88,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.Playlist
 import com.example.ui.theme.SoykenGold
@@ -177,11 +174,11 @@ fun SoykenHeader(
     }
 
     val neutralSwitchColors = SwitchDefaults.colors(
-        checkedThumbColor = MaterialTheme.colorScheme.surface,
-        checkedTrackColor = SoykenGold.copy(alpha = 0.88f),
-        checkedBorderColor = SoykenGold.copy(alpha = 0.88f),
+        checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+        checkedTrackColor = MaterialTheme.colorScheme.primary,
+        checkedBorderColor = MaterialTheme.colorScheme.primary,
         uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        uncheckedTrackColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
+        uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f),
         uncheckedBorderColor = MaterialTheme.colorScheme.outline
     )
 
@@ -277,7 +274,7 @@ fun SoykenHeader(
             )
             val triggerBorderColor by animateColorAsState(
                 targetValue = if (isMenuExpanded) {
-                    SoykenGold.copy(alpha = 0.7f)
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
                 } else {
                     MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
                 },
@@ -360,7 +357,7 @@ fun SoykenHeader(
                                 Icon(
                                     imageVector = if (expanded) Icons.Rounded.Close else Icons.Rounded.Tune,
                                     contentDescription = null,
-                                    tint = if (expanded) SoykenGold else MaterialTheme.colorScheme.onSurface,
+                                    tint = if (expanded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(20.dp)
                                 )
                             }
@@ -376,7 +373,7 @@ fun SoykenHeader(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                         tonalElevation = 0.dp,
                         shadowElevation = 16.dp,
-                        border = BorderStroke(1.dp, SoykenGold.copy(alpha = 0.32f)),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)),
                         modifier = Modifier
                             .widthIn(min = 296.dp, max = 336.dp)
                             .testTag("top_right_dropdown_menu")
@@ -386,7 +383,7 @@ fun SoykenHeader(
                                 .fillMaxWidth()
                                 .heightIn(max = 500.dp)
                                 .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             // 1. ÜYELİK
@@ -404,9 +401,8 @@ fun SoykenHeader(
                                     } else {
                                         "4K Ultra HD, Turbo bağlantı, sınırsız liste & PiP"
                                     },
-                                    titleColor = SoykenGold,
+                                    titleColor = MaterialTheme.colorScheme.primary,
                                     icon = Icons.Default.WorkspacePremium,
-                                    isGoldAccent = true,
                                     onClick = {
                                         closeMenu(restoreFocus = false)
                                         onOpenPremium()
@@ -422,7 +418,6 @@ fun SoykenHeader(
                                         "Davet koduyla ücretsiz katıl • Oda kurma PRO"
                                     },
                                     icon = Icons.Default.Groups,
-                                    isGoldAccent = true,
                                     onClick = {
                                         closeMenu(restoreFocus = false)
                                         onOpenWatchParty()
@@ -443,7 +438,6 @@ fun SoykenHeader(
                                     title = "M3U / Liste Ekle",
                                     subtitle = "URL, dosya veya metin ile yeni liste ekle",
                                     icon = Icons.Default.Add,
-                                    isGoldAccent = true,
                                     onClick = {
                                         closeMenu(restoreFocus = false)
                                         onOpenImport()
@@ -466,8 +460,6 @@ fun SoykenHeader(
                                     title = SmartMenuCopy.CENTRAL_M3U_TITLE,
                                     subtitle = SmartMenuCopy.resolveCentralM3uSubtitle(isCentralM3uInstalled),
                                     icon = Icons.Default.CloudDownload,
-                                    iconTint = SoykenGold,
-                                    isGoldAccent = true,
                                     onClick = {
                                         closeMenu(restoreFocus = false)
                                         onLoadCentralM3u()
@@ -630,8 +622,6 @@ fun SoykenHeader(
                                     title = SmartMenuCopy.FEATURE_REQUEST_TITLE,
                                     subtitle = SmartMenuCopy.FEATURE_REQUEST_SUBTITLE,
                                     icon = Icons.Outlined.Lightbulb,
-                                    iconTint = SoykenGold,
-                                    isGoldAccent = true,
                                     onClick = {
                                         closeMenu(restoreFocus = false)
                                         onOpenFeatureRequest()
@@ -650,26 +640,6 @@ fun SoykenHeader(
                                     testTag = "privacy_policy_button"
                                 )
                             }
-
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                            )
-
-                            // Dynamic App Version Footer
-                            Text(
-                                text = SmartMenuCopy.formatDynamicVersionFooter(BuildConfig.VERSION_NAME),
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Medium,
-                                    letterSpacing = 0.4.sp
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp)
-                                    .testTag("smart_menu_version_footer")
-                            )
                         }
                     }
                 }
@@ -744,18 +714,18 @@ private fun SmartMenuAccordionSection(
     val headerShape = RoundedCornerShape(12.dp)
     val headerBg by animateColorAsState(
         targetValue = if (isExpanded) {
-            SoykenGold.copy(alpha = 0.13f)
+            MaterialTheme.colorScheme.surfaceVariant
         } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f)
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
         },
         animationSpec = tween(durationMillis = 180),
         label = "accordionHeaderBg_${section.name}"
     )
     val headerBorder by animateColorAsState(
         targetValue = if (isExpanded) {
-            SoykenGold.copy(alpha = 0.55f)
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
         } else {
-            MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
         },
         animationSpec = tween(durationMillis = 180),
         label = "accordionHeaderBorder_${section.name}"
@@ -787,7 +757,11 @@ private fun SmartMenuAccordionSection(
                         .size(6.dp)
                         .clip(CircleShape)
                         .background(
-                            if (isExpanded) SoykenGold else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            if (isExpanded) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)
+                            }
                         )
                 )
                 Text(
@@ -796,7 +770,11 @@ private fun SmartMenuAccordionSection(
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.8.sp
                     ),
-                    color = if (isExpanded) SoykenGold else MaterialTheme.colorScheme.onSurface
+                    color = if (isExpanded) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
                 )
             }
 
@@ -807,7 +785,11 @@ private fun SmartMenuAccordionSection(
                     Icons.Default.KeyboardArrowDown
                 },
                 contentDescription = if (isExpanded) "${section.title} kapat" else "${section.title} aç",
-                tint = if (isExpanded) SoykenGold else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (isExpanded) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -839,7 +821,6 @@ private fun SmartMenuItemRow(
     testTag: String,
     titleColor: Color = MaterialTheme.colorScheme.onSurface,
     iconTint: Color = MaterialTheme.colorScheme.primary,
-    isGoldAccent: Boolean = false,
     showProBadge: Boolean = false,
     trailing: (@Composable () -> Unit)? = null
 ) {
@@ -857,8 +838,7 @@ private fun SmartMenuItemRow(
     ) {
         MenuIconBadge(
             icon = icon,
-            iconTint = iconTint,
-            isSubtleBrandAccent = isGoldAccent
+            iconTint = iconTint
         )
 
         Spacer(modifier = Modifier.width(10.dp))
@@ -899,27 +879,16 @@ private fun SmartMenuItemRow(
 @Composable
 private fun MenuIconBadge(
     icon: ImageVector,
-    iconTint: Color = MaterialTheme.colorScheme.primary,
-    isSubtleBrandAccent: Boolean = false
+    iconTint: Color = MaterialTheme.colorScheme.primary
 ) {
     Box(
         modifier = Modifier
             .size(34.dp)
             .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (isSubtleBrandAccent) {
-                    SoykenGold.copy(alpha = 0.16f)
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)
-                }
-            )
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f))
             .border(
                 width = 1.dp,
-                color = if (isSubtleBrandAccent) {
-                    SoykenGold.copy(alpha = 0.4f)
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
-                },
+                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.65f),
                 shape = RoundedCornerShape(10.dp)
             ),
         contentAlignment = Alignment.Center
@@ -938,8 +907,8 @@ private fun ProMiniPill() {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(5.dp))
-            .background(SoykenGold.copy(alpha = 0.2f))
-            .border(0.8.dp, SoykenGold.copy(alpha = 0.75f), RoundedCornerShape(5.dp))
+            .background(MaterialTheme.colorScheme.primaryContainer)
+            .border(0.8.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f), RoundedCornerShape(5.dp))
             .padding(horizontal = 5.dp, vertical = 1.dp)
     ) {
         Text(
@@ -948,7 +917,7 @@ private fun ProMiniPill() {
                 fontSize = 9.sp,
                 fontWeight = FontWeight.ExtraBold
             ),
-            color = SoykenGold
+            color = MaterialTheme.colorScheme.primary
         )
     }
 }

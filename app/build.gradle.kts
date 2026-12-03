@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.soykenplay.txvqen"
     minSdk = 24
     targetSdk = 36
-    versionCode = 40
-    versionName = "40.0"
+    versionCode = 42
+    versionName = "42.0"
 
     buildConfigField(
       "String",
@@ -110,7 +110,7 @@ dependencies {
   // implementation(libs.androidx.camera.lifecycle)
   // implementation(libs.androidx.camera.view)
   implementation(libs.androidx.compose.material.icons.core)
-  implementation(libs.androidx.compose.material.icons.extended)
+  // implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
   implementation(libs.androidx.compose.ui)
   implementation(libs.androidx.compose.ui.graphics)

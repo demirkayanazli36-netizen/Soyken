@@ -130,6 +130,9 @@ class SmartMenuAndCentralM3uRegressionTest {
         assertFalse(headerSource.contains("onSendTestNotification"))
         assertFalse(headerSource.contains("Bağlantı Teşhis Raporu"))
         assertFalse(headerSource.contains("connection_diagnostics"))
+        assertFalse(headerSource.contains("smart_menu_version_footer"))
+        assertFalse(headerSource.contains("formatDynamicVersionFooter"))
+        assertFalse(headerSource.contains("isGoldAccent"))
     }
 
     // -------------------------------------------------------------------------

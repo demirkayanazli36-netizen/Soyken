@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="description" content="Soyken Play (v40.0) Gizlilik Politikası ve Privacy Policy — Türkçe &amp; English" />
+  <meta name="description" content="Soyken Play Gizlilik Politikası ve Privacy Policy — Türkçe &amp; English" />
   <meta name="theme-color" content="#0A0A0D" />
   <title>Soyken Play — Gizlilik Politikası / Privacy Policy</title>
   <style>
@@ -11,7 +11,6 @@
       --bg-primary: #09090c;
       --bg-elevated: #121218;
       --bg-card: #16161e;
-      --bg-card-hover: #1b1b25;
       --gold: #d4af37;
       --gold-bright: #f0d068;
       --gold-soft: rgba(212, 175, 55, 0.14);
@@ -21,8 +20,7 @@
       --text-secondary: #c9cad4;
       --text-muted: #989aa8;
       --radius-lg: 18px;
-      --radius-md: 12px;
-      --shadow-card: 0 12px 32px rgba(0, 0, 0, 0.45);
+      --shadow-card: 0 10px 28px rgba(0, 0, 0, 0.42);
     }
 
     *, *::before, *::after {
@@ -48,27 +46,18 @@
       line-height: 1.65;
     }
 
-    a {
-      color: var(--gold-bright);
-      text-decoration: none;
-    }
-
-    a:hover, a:focus-visible {
-      text-decoration: underline;
-    }
-
     .topbar {
       position: sticky;
       top: 0;
       z-index: 20;
-      background: rgba(9, 9, 12, 0.9);
+      background: rgba(9, 9, 12, 0.92);
       backdrop-filter: blur(12px);
       -webkit-backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--gold-border);
     }
 
     .topbar-inner {
-      max-width: 960px;
+      max-width: 820px;
       margin: 0 auto;
       padding: 14px 20px;
       display: flex;
@@ -85,9 +74,9 @@
     }
 
     .brand-badge {
-      width: 40px;
-      height: 40px;
-      border-radius: 12px;
+      width: 38px;
+      height: 38px;
+      border-radius: 11px;
       background: var(--gold-soft);
       border: 1px solid var(--gold-border);
       display: flex;
@@ -95,23 +84,15 @@
       justify-content: center;
       color: var(--gold-bright);
       font-weight: 800;
-      font-size: 18px;
-      letter-spacing: 0.02em;
+      font-size: 16px;
       flex-shrink: 0;
     }
 
-    .brand-text h1 {
+    .brand h1 {
       margin: 0;
       font-size: 1.05rem;
       font-weight: 800;
-      letter-spacing: 0.01em;
       color: var(--text-primary);
-    }
-
-    .brand-text p {
-      margin: 2px 0 0;
-      font-size: 0.78rem;
-      color: var(--text-muted);
     }
 
     .lang-switcher {
@@ -130,7 +111,7 @@
       color: var(--text-secondary);
       font-size: 0.875rem;
       font-weight: 600;
-      padding: 9px 16px;
+      padding: 8px 16px;
       min-height: 40px;
       border-radius: 9px;
       cursor: pointer;
@@ -155,9 +136,9 @@
     }
 
     .container {
-      max-width: 960px;
+      max-width: 820px;
       margin: 0 auto;
-      padding: 28px 20px 64px;
+      padding: 26px 20px 56px;
     }
 
     .policy-view {
@@ -172,154 +153,78 @@
       background: linear-gradient(145deg, rgba(212, 175, 55, 0.14), rgba(22, 22, 30, 0.96) 55%);
       border: 1px solid var(--gold-border);
       border-radius: var(--radius-lg);
-      padding: 26px 24px;
+      padding: 24px 22px;
       box-shadow: var(--shadow-card);
-      margin-bottom: 24px;
-    }
-
-    .hero-eyebrow {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 0.78rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--gold-bright);
-      background: rgba(212, 175, 55, 0.14);
-      border: 1px solid rgba(212, 175, 55, 0.35);
-      border-radius: 999px;
-      padding: 5px 12px;
-      margin-bottom: 14px;
+      margin-bottom: 20px;
     }
 
     .hero h2 {
-      margin: 0 0 8px;
-      font-size: clamp(1.5rem, 3.2vw, 2.05rem);
+      margin: 0 0 10px;
+      font-size: clamp(1.4rem, 3vw, 1.85rem);
       font-weight: 800;
       line-height: 1.25;
       color: var(--text-primary);
     }
 
-    .hero-meta {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px 20px;
-      font-size: 0.85rem;
-      color: var(--text-muted);
-      margin-bottom: 16px;
-    }
-
-    .hero-meta strong {
-      color: var(--gold-bright);
-      font-weight: 600;
-    }
-
     .hero-summary {
       margin: 0;
-      font-size: 0.96rem;
+      font-size: 0.95rem;
       color: var(--text-secondary);
-    }
-
-    .toc {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border-subtle);
-      border-radius: var(--radius-lg);
-      padding: 18px 20px;
-      margin-bottom: 24px;
-    }
-
-    .toc-title {
-      margin: 0 0 12px;
-      font-size: 0.82rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      text-transform: uppercase;
-      color: var(--gold);
-    }
-
-    .toc-grid {
-      list-style: none;
-      margin: 0;
-      padding: 0;
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 8px 16px;
-    }
-
-    .toc-grid a {
-      display: flex;
-      align-items: baseline;
-      gap: 8px;
-      font-size: 0.88rem;
-      color: var(--text-secondary);
-      padding: 4px 0;
-    }
-
-    .toc-grid a:hover {
-      color: var(--gold-bright);
-    }
-
-    .toc-num {
-      color: var(--gold);
-      font-weight: 700;
-      min-width: 22px;
     }
 
     .sections {
       display: flex;
       flex-direction: column;
-      gap: 16px;
+      gap: 14px;
     }
 
     .section-card {
       background: var(--bg-card);
       border: 1px solid var(--border-subtle);
       border-radius: var(--radius-lg);
-      padding: 22px 22px 20px;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
-      scroll-margin-top: 86px;
-    }
-
-    .section-card:hover {
-      border-color: rgba(212, 175, 55, 0.28);
+      padding: 20px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
     }
 
     .section-header {
       display: flex;
       align-items: center;
       gap: 12px;
-      margin-bottom: 12px;
+      margin-bottom: 10px;
     }
 
     .section-num {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 30px;
-      height: 30px;
+      min-width: 28px;
+      height: 28px;
       padding: 0 8px;
-      border-radius: 9px;
+      border-radius: 8px;
       background: var(--gold-soft);
       border: 1px solid var(--gold-border);
       color: var(--gold-bright);
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       font-weight: 800;
       flex-shrink: 0;
     }
 
     .section-card h3 {
       margin: 0;
-      font-size: 1.08rem;
+      font-size: 1.02rem;
       font-weight: 700;
       color: var(--text-primary);
       line-height: 1.35;
     }
 
     .section-card p {
-      margin: 0 0 12px;
-      font-size: 0.94rem;
-      color: var(--text-primary);
+      margin: 0;
+      font-size: 0.93rem;
+      color: var(--text-secondary);
+    }
+
+    .section-card p + ul {
+      margin-top: 10px;
     }
 
     .section-card ul {
@@ -328,12 +233,12 @@
       list-style: none;
       display: flex;
       flex-direction: column;
-      gap: 9px;
+      gap: 8px;
     }
 
     .section-card li {
       position: relative;
-      padding-left: 18px;
+      padding-left: 16px;
       font-size: 0.91rem;
       color: var(--text-secondary);
     }
@@ -348,22 +253,14 @@
     }
 
     .footer {
-      margin-top: 32px;
-      padding: 22px 20px;
+      margin-top: 26px;
+      padding: 16px 20px;
       border-top: 1px solid var(--gold-border);
       background: var(--bg-elevated);
       border-radius: var(--radius-lg);
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      font-size: 0.86rem;
+      text-align: center;
+      font-size: 0.85rem;
       color: var(--text-muted);
-    }
-
-    .footer strong {
-      color: var(--text-primary);
     }
 
     @media (max-width: 640px) {
@@ -372,15 +269,15 @@
       }
 
       .container {
-        padding: 18px 14px 48px;
+        padding: 18px 14px 44px;
       }
 
       .hero {
-        padding: 20px 16px;
+        padding: 18px 16px;
       }
 
       .section-card {
-        padding: 18px 16px;
+        padding: 16px;
       }
 
       .lang-switcher {
@@ -392,17 +289,6 @@
         text-align: center;
       }
     }
-
-    @media print {
-      .topbar, .toc {
-        display: none;
-      }
-      body, .section-card, .hero {
-        background: #ffffff;
-        color: #111111;
-        box-shadow: none;
-      }
-    }
   </style>
 </head>
 <body>
@@ -410,10 +296,7 @@
     <div class="topbar-inner">
       <div class="brand">
         <div class="brand-badge" aria-hidden="true">SP</div>
-        <div class="brand-text">
-          <h1>Soyken Play</h1>
-          <p>com.aistudio.soykenplay.txvqen • v40.0</p>
-        </div>
+        <h1>Soyken Play</h1>
       </div>
       <nav class="lang-switcher" aria-label="Language selection / Dil seçimi">
         <button id="btn-tr" class="lang-btn" type="button" aria-pressed="true" onclick="setPolicyLanguage('tr')">Türkçe</button>
@@ -426,401 +309,171 @@
     <!-- ==================== TURKISH VERSION ==================== -->
     <article id="policy-tr" class="policy-view active" lang="tr">
       <section class="hero">
-        <div class="hero-eyebrow">Soyken Play Resmi Gizlilik Politikası</div>
         <h2>Gizlilik Politikası</h2>
-        <div class="hero-meta">
-          <span><strong>Uygulama:</strong> Soyken Play v40.0</span>
-          <span><strong>Paket Kimliği:</strong> com.aistudio.soykenplay.txvqen</span>
-          <span><strong>Son Güncelleme:</strong> 2 Aralık 2026</span>
-          <span><strong>İletişim:</strong> <a href="mailto:polazmaison@gmail.com">polazmaison@gmail.com</a></span>
-        </div>
-        <p class="hero-summary">Soyken Play, temel medya oynatıcı işlevlerini hesap oluşturmadan cihazınızda yerel olarak sunar. Soyken Premium, Birlikte İzle (Watch Party), Merkezi VİP M3U listesi veya Soyken Smart Connect 2.0 özelliklerini kullandığınızda yalnızca ilgili işlevin çalışması için gerekli veriler işlenir. Uygulama kişisel verileri reklam amacıyla kullanmaz, reklam SDK'sı içermez ve kullanıcı verilerini üçüncü taraflara satmaz.</p>
+        <p class="hero-summary">Soyken Play, temel medya oynatma işlevlerini hesap gerektirmeden cihazınızda yerel olarak sunar. Bulut tabanlı özellikleri kullandığınızda yalnızca ilgili özelliğin çalışması için gerekli veriler işlenir. Uygulama reklam göstermez ve verilerinizi satmaz.</p>
       </section>
-
-      <nav class="toc" aria-label="İçindekiler">
-        <div class="toc-title">Bölümler</div>
-        <ol class="toc-grid">
-          <li><a href="#tr-local-data"><span class="toc-num">1.</span> Cihazda Yerel Olarak Saklanan Veriler</a></li>
-          <li><a href="#tr-google-auth"><span class="toc-num">2.</span> Google ile Giriş ve Firebase Authentication</a></li>
-          <li><a href="#tr-billing-rtdn-appcheck"><span class="toc-num">3.</span> Google Play Billing, Abonelik Doğrulaması, RTDN ve Firebase App Check</a></li>
-          <li><a href="#tr-watch-party"><span class="toc-num">4.</span> Birlikte İzle (Watch Party), Sohbet ve Danmaku</a></li>
-          <li><a href="#tr-central-m3u"><span class="toc-num">5.</span> Merkezi GitHub VİP M3U Listesi ve Otomatik Güncellemeler</a></li>
-          <li><a href="#tr-smart-connect"><span class="toc-num">6.</span> Soyken Smart Connect 2.0 ve DNS Gizliliği</a></li>
-          <li><a href="#tr-support-email"><span class="toc-num">7.</span> İstek &amp; Öneri ve Sorun Bildir</a></li>
-          <li><a href="#tr-permissions"><span class="toc-num">8.</span> Uygulama İzinleri</a></li>
-          <li><a href="#tr-security-retention"><span class="toc-num">9.</span> Veri Güvenliği ve Veri Saklama Süreleri</a></li>
-          <li><a href="#tr-rights-contact"><span class="toc-num">10.</span> Kullanıcı Gizlilik Hakları ve İletişim</a></li>
-        </ol>
-      </nav>
 
       <div class="sections">
         <section id="tr-local-data" class="section-card">
           <div class="section-header">
             <span class="section-num">1</span>
-            <h3>Cihazda Yerel Olarak Saklanan Veriler</h3>
+            <h3>Cihazda Saklanan Veriler</h3>
           </div>
-          <p>Kişisel medya deneyiminize ait veriler cihazınızdaki yerel Room veritabanında (soyken_play.db) ve yerel uygulama tercihlerinde (SharedPreferences) saklanır. Kişisel M3U oynatma listeleriniz, yayın bağlantılarınız ve izleme geçmişiniz Soyken Play sunucularına aktarılmaz.</p>
-          <ul>
-            <li>Yerel Room veritabanı: İçe aktarılan M3U/M3U8 oynatma listeleri, kanal/film/dizi kayıtları, favoriler, kaldığınız yerden izleme ilerlemesi ve program hatırlatıcıları.</li>
-            <li>Yerel uygulama tercihleri: Karanlık/Açık tema, bildirim ayarı, arka planda mini oynatma (PiP), Turbo hızlı bağlantı, Smart Category sabitleme/sıralama tercihleri, Watch Party sohbet/Danmaku görünüm ayarları ve Merkezi VİP M3U eşitleme üst verileri (ETag, Last-Modified, SHA-256).</li>
-            <li>Android yedekleme notu: Uygulama standart Android yedekleme (allowBackup) yapılandırmasına sahiptir; cihazınızda Android otomatik yedekleme açıksa yerel tercih ve veritabanı dosyaları Android sistem politikasına tabi olabilir.</li>
-          </ul>
+          <p>Eklediğiniz M3U oynatma listeleri, kanallar, favoriler, izleme ilerlemesi, hatırlatıcılar ve uygulama tercihleri yalnızca cihazınızda yerel olarak saklanır. Kişisel listeleriniz ve yayın bağlantılarınız sunucularımıza aktarılmaz.</p>
         </section>
 
-        <section id="tr-google-auth" class="section-card">
+        <section id="tr-account-billing" class="section-card">
           <div class="section-header">
             <span class="section-num">2</span>
-            <h3>Google ile Giriş ve Firebase Authentication</h3>
+            <h3>Hesap ve Abonelik</h3>
           </div>
-          <p>Soyken Play'de temel medya oynatma için giriş yapmak zorunlu değildir. Soyken Premium abonelik doğrulaması veya Birlikte İzle (Watch Party) özelliklerini kullanmak istediğinizde Android Credential Manager üzerinden Google ile Giriş ve Firebase Authentication kullanılır. Anonim giriş kullanılmaz.</p>
+          <p>Temel oynatma için giriş gerekmez. Premium abonelik veya Birlikte İzle kullanıldığında Google ile Giriş ve Firebase Authentication üzerinden temel hesap bilgileriniz yalnızca kimlik doğrulama amacıyla işlenir.</p>
           <ul>
-            <li>İşlenen veriler: Firebase Kullanıcı Kimliği (UID), Google hesabınıza ait e-posta adresi, görünen ad (displayName) ve oturum doğrulama belirteci (Firebase ID Token).</li>
-            <li>Kullanım amacı: Hesap doğrulaması, Premium abonelik haklarının hesabınızla eşleştirilmesi ve Birlikte İzle odalarında katılımcı kimliğinin gösterilmesi.</li>
-            <li>Oturum kapatma: Uygulama içinden çıkış yaptığınızda cihazdaki aktif oturum ve yerel abonelik önbelleği temizlenir.</li>
-          </ul>
-        </section>
-
-        <section id="tr-billing-rtdn-appcheck" class="section-card">
-          <div class="section-header">
-            <span class="section-num">3</span>
-            <h3>Google Play Billing, Abonelik Doğrulaması, RTDN ve Firebase App Check</h3>
-          </div>
-          <p>Soyken Premium abonelik satın alma, yenileme ve iptal işlemleri Google Play Billing altyapısı üzerinden yürütülür. Kredi kartı veya banka bilgileriniz Soyken Play tarafından görülmez ve saklanmaz.</p>
-          <ul>
-            <li>Sunucu taraflı doğrulama ve Google Play Developer API: Satın alma veya geri yükleme sonrasında satın alma belirteci (purchaseToken) ve ürün kimliği (soyken_premium) HTTPS üzerinden Firebase Cloud Functions (verifyPlaySubscription) servisine iletilir ve Google Play Developer API (Subscriptions V2) ile doğrulanır.</li>
-            <li>RTDN (Real-Time Developer Notifications): Abonelik yenileme, iptal, askıya alma veya iade durumları Google Play RTDN (Cloud Pub/Sub -&gt; playRtdnWebhook) bildirimleriyle sunucuda güncellenir.</li>
-            <li>Firestore kayıtları: Doğrulanan abonelik hakları Firestore üzerindeki kullanıcı kaydında (/users/{uid}/entitlements/premium), satın alma belirtecinin SHA-256 özeti ile hesap eşleşmesi (/play_purchase_tokens) ve tekrar önleme RTDN olay kayıtları (/play_rtdn_events) sunucu tarafında saklanır.</li>
-            <li>Yerel çevrimdışı önbellek: Doğrulanan abonelik durumu, kısa süreli çevrimdışı kullanım için cihazda en fazla 24 saat süreyle yerel önbellekte tutulabilir.</li>
-            <li>Firebase App Check ve Play Integrity: Sürüm derlemelerinde sunucu isteklerinin gerçek Soyken Play uygulamasından geldiğini doğrulamak ve kötüye kullanımı önlemek için Google Play Integrity tabanlı Firebase App Check belirteci (X-Firebase-AppCheck) kullanılır.</li>
+            <li>Ödeme ve abonelik işlemleri Google Play tarafından yürütülür; kart bilgileriniz uygulamada saklanmaz.</li>
+            <li>Abonelik doğrulaması ve uygulama güvenliği için Firebase hizmetleri ile Google Play Integrity kullanılır.</li>
           </ul>
         </section>
 
         <section id="tr-watch-party" class="section-card">
           <div class="section-header">
+            <span class="section-num">3</span>
+            <h3>Birlikte İzle (Watch Party)</h3>
+          </div>
+          <p>Birlikte İzle odalarında yalnızca eşzamanlı oynatma durumu, çevrimiçi bilgisi, görünen ad, içerik başlığı ve sohbet/Danmaku mesajları Firebase üzerinden paylaşılır. Kişisel yayın bağlantılarınız ve erişim bilgileriniz kesinlikle paylaşılmaz.</p>
+        </section>
+
+        <section id="tr-network-m3u" class="section-card">
+          <div class="section-header">
             <span class="section-num">4</span>
-            <h3>Birlikte İzle (Watch Party), Sohbet ve Danmaku</h3>
+            <h3>Merkezi M3U ve Akıllı Bağlantı</h3>
           </div>
-          <p>Birlikte İzle özelliği, katılımcıların oynatma durumunu eşzamanlı takip etmesini ve oda içinde canlı sohbet / kayan mesaj (Danmaku) paylaşmasını sağlar. Oda kurmak için aktif Soyken Premium gerekir; 6 haneli davet koduyla katılmak Google ile giriş yapan tüm kullanıcılara ücretsizdir.</p>
           <ul>
-            <li>Firestore verileri: Oda meta bilgileri, katılımcı listesi (UID, görünen ad, oda rolü) ve oda içi sohbet / Danmaku mesajları (watch_party_rooms, participants, messages).</li>
-            <li>Realtime Database verileri: Aktif odanın oynatma eşzamanlama durumu (oynat/duraklat, zaman konumu, hız, canlı gecikme), son 50 senkronizasyon olayı ve katılımcıların çevrimiçi / bağlantı durumu (presence, connectionStatus).</li>
-            <li>İçerik meta bilgisi sınırı: Yalnızca içerik başlığı, türü (Canlı TV / VOD), kategori veya EPG ipucu paylaşılır. Yayın adresleriniz (stream URL), M3U bağlantılarınız, kullanıcı adlarınız veya şifreleriniz Watch Party sunucularına kesinlikle gönderilmez ve kaydedilmez.</li>
-            <li>Katılımcı görünürlüğü: Oda içinde paylaştığınız görünen adınız, çevrimiçi durumunuz ve sohbet / Danmaku mesajlarınız yalnızca aynı aktif odadaki diğer katılımcılar tarafından görülür.</li>
-          </ul>
-        </section>
-
-        <section id="tr-central-m3u" class="section-card">
-          <div class="section-header">
-            <span class="section-num">5</span>
-            <h3>Merkezi GitHub VİP M3U Listesi ve Otomatik Güncellemeler</h3>
-          </div>
-          <p>Ayarlar menüsündeki "Güncel M3U Listesini Yükle" seçeneği tüm kullanıcılara açıktır ve ücretsiz kullanıcıların mevcut 1 oynatma listesi limitine dahildir (Seçenek B). Kullanıcı bu seçeneğe dokunmadıkça herhangi bir indirme veya otomatik güncelleme başlatılmaz.</p>
-          <ul>
-            <li>Tek dokunuşla indirme ve yerel kayıt: İsteğiniz üzerine herkese açık GitHub RAW HTTPS bağlantısından (raw.githubusercontent.com) M3U dosyası indirilir ve cihazınıza yerel "VİP" listesi (soyken://central-github-m3u) olarak kaydedilir.</li>
-            <li>Otomatik ve manuel güncellemeler: "VİP" listesi cihazınızda bulunduğu sürece uygulama açılışında, uygun aralıklarla ön plana dönüşte (en az 6 saat aralıkla), WorkManager arka plan göreviyle yaklaşık 6 saatte bir ve butona tekrar dokunduğunuzda manuel olarak ETag, Last-Modified ve SHA-256 kontrolü yapılır.</li>
-            <li>Kimlik bilgisiz istek: GitHub istekleri Smart Connect 2.0'dan izole ayrı bir HTTPS istemcisiyle yapılır; Google hesabınız, Firebase UID, e-posta adresi veya cihaz kimliği gönderilmez.</li>
-            <li>Güncellemelerin durdurulması: "VİP" listesini sildiğinizde bekleyen otomatik güncellemeler iptal edilir ve yerel senkronizasyon kayıtları temizlenir.</li>
-            <li>Üçüncü taraf sunucu ve içerik uyarısı: GitHub sunucuları ve CDN altyapısı, standart ağ bağlantısının gereği olarak IP adresinizi ve HTTP bağlantı üst verilerini kendi gizlilik politikası kapsamında işleyebilir. Merkezi M3U dosyası herkese açıktır; yalnızca dağıtım yetkisine sahip olunan içerikler kullanılmalıdır.</li>
-          </ul>
-        </section>
-
-        <section id="tr-smart-connect" class="section-card">
-          <div class="section-header">
-            <span class="section-num">6</span>
-            <h3>Soyken Smart Connect 2.0 ve DNS Gizliliği</h3>
-          </div>
-          <p>Soyken Smart Connect 2.0, medya yayın bağlantılarının açılış hızını ve kararlılığını artırmak için VPN veya proxy kullanmadan otomatik DNS hız ölçümü ve alternatif DNS sağlayıcısına otomatik geçiş uygular.</p>
-          <ul>
-            <li>Kaynak kodda tanımlı aktif DNS sağlayıcıları: Android SYSTEM DNS, şifreli DoH/DoT öncelikli Cloudflare, Google, Quad9 ve AdGuard Filtresiz DNS (AdGuard Unfiltered), ayrıca yalnızca yedek (fallback) olarak klasik UDP/TCP 53 kullanan Comodo ve OpenDNS.</li>
-            <li>Şifreli DNS önceliği ve klasik fallback: Şifreli DNS (DoH ve DoT) her zaman önceliklidir. Klasik DNS (Comodo / OpenDNS UDP/TCP 53) yalnızca şifreli sağlayıcıların geçici olarak erişilemediği durumlarda devreye girer; TLS doğrulama hatasında şifresiz DNS'e düşüş yapılmaz.</li>
-            <li>VPN ve Android Özel DNS koruması: Cihazda aktif bir VPN veya Android Özel DNS (Private DNS) algılandığında ya da yerel ağ (LAN) alan adlarında harici DNS sağlayıcıları otomatik olarak devre dışı bırakılır ve yalnızca Android SYSTEM DNS kullanılır.</li>
-            <li>Sorgu kapsamı ve harici sağlayıcılar: Harici DNS sağlayıcılarına yalnızca oynatılacak medya sunucusunun alan adı (hostname) iletilir; tam yayın adresleri, kullanıcı adları, şifreler, belirteçler veya çerezler DNS önbelleğinde saklanmaz. Sorgu gönderilen harici DNS sağlayıcıları, ağ bağlantısının doğası gereği IP adresinizi ve DNS sorgu bilgilerini kendi gizlilik politikalarına göre işleyebilir.</li>
-          </ul>
-        </section>
-
-        <section id="tr-support-email" class="section-card">
-          <div class="section-header">
-            <span class="section-num">7</span>
-            <h3>İstek &amp; Öneri ve Sorun Bildir</h3>
-          </div>
-          <p>"İstek &amp; Öneri" ve "Sorun Bildir" özellikleri kullanıcı tarafından başlatılan e-posta mekanizmasıyla (Android ACTION_SENDTO ve mailto:polazmaison@gmail.com) çalışır. Uygulama arka planda kendi sunucusuna e-posta göndermez; cihazınızdaki e-posta uygulamasında bir taslak hazırlar ve gönderim yalnızca sizin onayınızla gerçekleşir. E-posta uygulaması bulunmayan cihazlarda (ör. Android TV) hazırlanan metni panoya kopyalama alternatifi sunulur.</p>
-          <ul>
-            <li>İstek &amp; Öneri taslağı: Yalnızca seçtiğiniz talep türü (Kanal isteği, Film isteği, Dizi isteği, Özellik önerisi, Diğer), yazdığınız içerik adı/konu, isteğe bağlı ek açıklama ve uygulama sürümü eklenir. Kişisel hesap bilgisi, Firebase UID, cihaz modeli, cihaz kimliği veya M3U bağlantıları eklenmez.</li>
-            <li>Sorun Bildir taslağı: Seçtiğiniz sorun türü, isteğe bağlı notunuz, seçili kanal bilgileri (kanal numarası, adı, kategorisi, yerel kayıt ID'si ve temizlenmiş yayın bağlantısı), oynatma listesi adı, tespit edilen mükerrer kanallar, aktif oynatıcı hata metni, uygulama sürümü, cihaz üreticisi/modeli, Android sürümü ve bildirim zamanı taslağa eklenir. Gönderim öncesinde e-posta uygulamanızda içeriği inceleyebilir veya düzenleyebilirsiniz.</li>
-            <li>İşleme amacı: Gönüllü olarak polazmaison@gmail.com adresine ilettiğiniz destek e-postaları yalnızca talebinizi değerlendirmek, teknik sorunu incelemek ve size yanıt vermek amacıyla işlenir.</li>
+            <li>İsteğe bağlı Merkezi VİP M3U listesi yalnızca siz seçtiğinizde GitHub üzerinden HTTPS ile indirilir ve güncellenir; kimlik bilgileriniz gönderilmez.</li>
+            <li>Smart Connect, bağlantıyı hızlandırmak için şifreli DNS (DoH/DoT) öncelikli sorgular kullanır; yalnızca medya sunucusunun alan adını çözümler ve aktif VPN veya Android Özel DNS algılandığında sistem DNS'ine geçer.</li>
           </ul>
         </section>
 
         <section id="tr-permissions" class="section-card">
           <div class="section-header">
-            <span class="section-num">8</span>
+            <span class="section-num">5</span>
             <h3>Uygulama İzinleri</h3>
           </div>
-          <p>Soyken Play yalnızca çalışması için gerekli Android izinlerini talep eder; konum, kamera, mikrofon, rehber veya geniş depolama izinleri istemez.</p>
-          <ul>
-            <li>INTERNET: Medya akışlarını oynatmak, Firebase hizmetlerine ve Google Play abonelik doğrulamasına bağlanmak, isteğe bağlı Merkezi VİP M3U listesini indirmek ve Smart Connect DNS çözümlemesi yapmak için.</li>
-            <li>ACCESS_NETWORK_STATE: Ağ bağlantısını, çevrimdışı durumunu ve aktif VPN / Android Özel DNS yapılandırmasını algılamak için.</li>
-            <li>POST_NOTIFICATIONS: Kullanıcı tarafından kurulan program hatırlatıcılarını ve medya oynatma bildirimlerini göstermek için.</li>
-            <li>VIBRATE: Planlanan program hatırlatma bildirimlerinde titreşim desteği için.</li>
-            <li>WAKE_LOCK: Video oynatımı sırasında ekranın ve oynatıcının kesintisiz çalışmasını sağlamak için.</li>
-          </ul>
+          <p>Uygulama yalnızca temel işlevler için gerekli izinleri kullanır: internet ve ağ durumu, hatırlatıcı bildirimleri, titreşim ve oynatma sırasında ekranı açık tutma. Konum, kamera, mikrofon veya rehber erişimi istenmez.</p>
         </section>
 
-        <section id="tr-security-retention" class="section-card">
+        <section id="tr-control-security" class="section-card">
           <div class="section-header">
-            <span class="section-num">9</span>
-            <h3>Veri Güvenliği ve Veri Saklama Süreleri</h3>
+            <span class="section-num">6</span>
+            <h3>Veri Kontrolü ve Güvenlik</h3>
           </div>
-          <p>Firebase Authentication, Firestore, Realtime Database, Cloud Functions, Google Play Billing doğrulaması ve Merkezi GitHub M3U indirmeleri aktarım sırasında HTTPS/TLS kullanır. Buna karşın kullanıcının kendi eklediği şifresiz (HTTP) medya yayın akışları ve şifreli DNS erişilemediğinde devreye giren klasik UDP/TCP 53 DNS sorguları şifrelenmemiş olabilir. Bulut fonksiyonlarının (Cloud Shell / canlı Firebase ortamı) çalışma yapılandırması istemci sürümünden bağımsız olarak güncellenebilir.</p>
-          <ul>
-            <li>Yerel Room veritabanı ve uygulama tercihleri: Siz silene, uygulama verilerini temizleyene veya uygulamayı kaldırana kadar cihazınızda kalır. Yerel Premium çevrimdışı önbelleği en fazla 24 saat geçerlidir ve çıkışta temizlenir.</li>
-            <li>Firebase Authentication, Firestore abonelik ve RTDN kayıtları: Hesap doğrulaması, abonelik hak yönetimi ve tekrar/dolandırıcılık koruması kapsamında ilgili Firebase / Google Cloud projelerinde saklanır; kod içinde tanımlı otomatik silme süresi (TTL) bulunmamaktadır.</li>
-            <li>Watch Party verileri: Oda kapatıldığında Realtime Database üzerindeki canlı oynatma ve çevrimiçi durum (presence) kayıtları kaldırılır (aktif odada senkronizasyon olayları en fazla son 50 kayıtla sınırlandırılır). Firestore üzerindeki kapatılan oda ve sohbet kayıtları için istemci veya fonksiyon kodunda tanımlı otomatik silme süresi bulunmamaktadır.</li>
-            <li>Cloud Functions günlükleri: Hata ayıklama ve güvenlik izleme amaçlı teknik sunucu günlükleri (ham belirteç ve anahtarlar maskelenerek; UID, durum kodu ve özet öneki içerebilir) Google Cloud Logging varsayılan saklama politikasına tabidir.</li>
-            <li>Destek e-postaları: polazmaison@gmail.com adresine gönderdiğiniz iletiler talebin sonuçlandırılması ve destek takibi için gerekli olduğu sürece saklanır.</li>
-          </ul>
-        </section>
-
-        <section id="tr-rights-contact" class="section-card">
-          <div class="section-header">
-            <span class="section-num">10</span>
-            <h3>Kullanıcı Gizlilik Hakları ve İletişim</h3>
-          </div>
-          <p>Yerel oynatma listelerinizi, favorilerinizi, hatırlatıcılarınızı ve uygulama tercihlerinizi istediğiniz zaman uygulama içinden veya Android sistem ayarlarından silebilir, Google hesabınızdan çıkış yapabilir ve aboneliklerinizi Google Play üzerinden yönetebilirsiniz.</p>
-          <ul>
-            <li>Mevcut sürüm durumu: Soyken Play 40.0 sürümünde uygulama içi otomatik hesap silme ekranı veya otomatik hesap silme servisi bulunmamaktadır.</li>
-            <li>Gizlilik talepleri ve iletişim: Kişisel verileriniz hakkında bilgi alma, düzeltme veya manuel veri/hesap kaldırma talepleriniz ve tüm gizlilik sorularınız için bizimle e-posta üzerinden iletişime geçebilirsiniz.</li>
-            <li>İletişim e-posta adresi: polazmaison@gmail.com</li>
-            <li>Yayın ve telif notu: Soyken Play bir medya oynatıcıdır; kullanıcılar yalnızca yasal ve dağıtım/izleme yetkisine sahip oldukları içerikleri kullanmakla yükümlüdür.</li>
-          </ul>
+          <p>Bulut iletişimleri HTTPS/TLS ile korunur. Yerel listelerinizi ve tercihlerinizi dilediğiniz zaman uygulama içinden veya cihaz ayarlarından silebilir, hesabınızdan çıkış yapabilir ve aboneliklerinizi Google Play üzerinden yönetebilirsiniz.</p>
         </section>
       </div>
 
-      <footer class="footer">
-        <div><strong>Soyken Play v40.0</strong> • Son Güncelleme: 2 Aralık 2026</div>
-        <div>İletişim: <a href="mailto:polazmaison@gmail.com">polazmaison@gmail.com</a></div>
-      </footer>
+      <footer class="footer">Soyken Play — Gizlilik Politikası</footer>
     </article>
 
     <!-- ==================== ENGLISH VERSION ==================== -->
     <article id="policy-en" class="policy-view" lang="en">
       <section class="hero">
-        <div class="hero-eyebrow">Soyken Play Official Privacy Policy</div>
         <h2>Privacy Policy</h2>
-        <div class="hero-meta">
-          <span><strong>Application:</strong> Soyken Play v40.0</span>
-          <span><strong>Package ID:</strong> com.aistudio.soykenplay.txvqen</span>
-          <span><strong>Last Updated:</strong> December 2, 2026</span>
-          <span><strong>Contact:</strong> <a href="mailto:polazmaison@gmail.com">polazmaison@gmail.com</a></span>
-        </div>
-        <p class="hero-summary">Soyken Play provides core media playback locally on your device without requiring an account. When you use Soyken Premium, Watch Party, the centralized VİP M3U list, or Soyken Smart Connect 2.0, only the data required for those features is processed. The app does not use personal data for advertising, includes no advertising SDKs, and does not sell user data to third parties.</p>
+        <p class="hero-summary">Soyken Play provides core media playback locally on your device without requiring an account. When you use cloud-based features, only the data required for those features is processed. The app shows no ads and does not sell your data.</p>
       </section>
-
-      <nav class="toc" aria-label="Table of contents">
-        <div class="toc-title">Sections</div>
-        <ol class="toc-grid">
-          <li><a href="#en-local-data"><span class="toc-num">1.</span> Data Stored Locally on Your Device</a></li>
-          <li><a href="#en-google-auth"><span class="toc-num">2.</span> Google Sign-In and Firebase Authentication</a></li>
-          <li><a href="#en-billing-rtdn-appcheck"><span class="toc-num">3.</span> Google Play Billing, Subscription Verification, RTDN, and Firebase App Check</a></li>
-          <li><a href="#en-watch-party"><span class="toc-num">4.</span> Watch Party, Chat, and Danmaku</a></li>
-          <li><a href="#en-central-m3u"><span class="toc-num">5.</span> Centralized GitHub VİP M3U List and Automatic Updates</a></li>
-          <li><a href="#en-smart-connect"><span class="toc-num">6.</span> Soyken Smart Connect 2.0 and DNS Privacy</a></li>
-          <li><a href="#en-support-email"><span class="toc-num">7.</span> Feature Requests &amp; Suggestions and Issue Reporting</a></li>
-          <li><a href="#en-permissions"><span class="toc-num">8.</span> App Permissions</a></li>
-          <li><a href="#en-security-retention"><span class="toc-num">9.</span> Data Security and Retention</a></li>
-          <li><a href="#en-rights-contact"><span class="toc-num">10.</span> User Privacy Rights and Contact</a></li>
-        </ol>
-      </nav>
 
       <div class="sections">
         <section id="en-local-data" class="section-card">
           <div class="section-header">
             <span class="section-num">1</span>
-            <h3>Data Stored Locally on Your Device</h3>
+            <h3>Data Stored on Your Device</h3>
           </div>
-          <p>Your personal media data is stored locally in the on-device Room database (soyken_play.db) and local app preferences (SharedPreferences). Your personal M3U playlists, stream URLs, and watch history are not uploaded to Soyken Play servers.</p>
-          <ul>
-            <li>Local Room database: Imported M3U/M3U8 playlists, channels/movies/series records, favorites, playback resume progress, and program reminders.</li>
-            <li>Local app preferences: Dark/Light theme, notification toggle, background mini-player (PiP), Turbo fast connect, Smart Category pinned/recent/sort preferences, Watch Party chat/Danmaku display settings, and centralized VİP M3U sync metadata (ETag, Last-Modified, SHA-256).</li>
-            <li>Android backup note: The app declares standard Android backup support (allowBackup); if Android Auto Backup is enabled on your device, local database and preference files may be subject to Android system backup behavior.</li>
-          </ul>
+          <p>Your imported M3U playlists, channels, favorites, watch progress, reminders, and app preferences are stored locally on your device. Your personal playlists and stream links are never uploaded to our servers.</p>
         </section>
 
-        <section id="en-google-auth" class="section-card">
+        <section id="en-account-billing" class="section-card">
           <div class="section-header">
             <span class="section-num">2</span>
-            <h3>Google Sign-In and Firebase Authentication</h3>
+            <h3>Account and Subscriptions</h3>
           </div>
-          <p>Signing in is not required for standard local playback. When you choose to use Soyken Premium subscription verification or Watch Party, authentication is handled via Google Sign-In (Android Credential Manager) and Firebase Authentication. Anonymous authentication is not used.</p>
+          <p>Signing in is not required for standard playback. When using Premium or Watch Party, Google Sign-In and Firebase Authentication process your basic account identifiers solely for authentication.</p>
           <ul>
-            <li>Processed data: Firebase User ID (UID), Google account email address, display name (displayName), and session authentication token (Firebase ID Token).</li>
-            <li>Purpose: Account authentication, linking verified Premium entitlements to your account, and identifying participants inside Watch Party rooms.</li>
-            <li>Sign-out: Signing out clears the active local session and cached Premium entitlement state on your device.</li>
-          </ul>
-        </section>
-
-        <section id="en-billing-rtdn-appcheck" class="section-card">
-          <div class="section-header">
-            <span class="section-num">3</span>
-            <h3>Google Play Billing, Subscription Verification, RTDN, and Firebase App Check</h3>
-          </div>
-          <p>Soyken Premium purchases, renewals, and cancellations are processed exclusively by Google Play Billing. Soyken Play never accesses or stores credit card or banking details.</p>
-          <ul>
-            <li>Server-side verification &amp; Google Play Developer API: After purchase or restore, the purchase token (purchaseToken) and product ID (soyken_premium) are sent over HTTPS to Firebase Cloud Functions (verifyPlaySubscription) and verified via Google Play Developer API (Subscriptions V2).</li>
-            <li>RTDN (Real-Time Developer Notifications): Renewals, cancellations, holds, and refunds are synchronized server-side via Google Play RTDN (Cloud Pub/Sub -&gt; playRtdnWebhook).</li>
-            <li>Firestore records: Verified entitlements are stored under /users/{uid}/entitlements/premium, along with server-only SHA-256 purchase token mappings (/play_purchase_tokens) and RTDN idempotency event records (/play_rtdn_events).</li>
-            <li>Local offline cache: Verified subscription status may be cached locally on-device for up to 24 hours to support brief offline usage.</li>
-            <li>Firebase App Check &amp; Play Integrity: Release builds use Google Play Integrity via Firebase App Check (X-Firebase-AppCheck header) to verify authentic app requests and prevent abuse.</li>
+            <li>Payments and subscriptions are handled by Google Play; card details are never stored by the app.</li>
+            <li>Firebase services and Google Play Integrity are used for subscription verification and app security.</li>
           </ul>
         </section>
 
         <section id="en-watch-party" class="section-card">
           <div class="section-header">
+            <span class="section-num">3</span>
+            <h3>Watch Party</h3>
+          </div>
+          <p>Inside Watch Party rooms, only playback sync state, online presence, display name, content title, and chat/Danmaku messages are shared via Firebase. Your personal stream URLs and credentials are never shared.</p>
+        </section>
+
+        <section id="en-network-m3u" class="section-card">
+          <div class="section-header">
             <span class="section-num">4</span>
-            <h3>Watch Party, Chat, and Danmaku</h3>
+            <h3>Central M3U and Smart Connect</h3>
           </div>
-          <p>Watch Party lets participants synchronize playback state and exchange live room chat / floating Danmaku messages. Hosting a room requires active Soyken Premium; joining with a 6-character invite code is free for signed-in Google users.</p>
           <ul>
-            <li>Firestore data: Room metadata, participant list (UID, display name, role), and room chat / Danmaku messages (watch_party_rooms, participants, messages).</li>
-            <li>Realtime Database data: Live playback synchronization state (play/pause, position, speed, live offset), the latest 50 sync events, and participant online/connection presence (presence, connectionStatus).</li>
-            <li>Strict stream privacy boundary: Only content metadata (title, type LIVE_TV/VOD, category or EPG hint) is shared. Your IPTV stream URLs, M3U links, usernames, or passwords are never transmitted to or stored on Watch Party servers.</li>
-            <li>Participant visibility: Your display name, online status, and chat / Danmaku messages are visible only to active participants inside the same room.</li>
-          </ul>
-        </section>
-
-        <section id="en-central-m3u" class="section-card">
-          <div class="section-header">
-            <span class="section-num">5</span>
-            <h3>Centralized GitHub VİP M3U List and Automatic Updates</h3>
-          </div>
-          <p>The "Güncel M3U Listesini Yükle" option in Settings is available to all users and counts toward free users' existing 1-playlist limit (Option B). No download or automatic update occurs unless you explicitly choose to install it.</p>
-          <ul>
-            <li>One-tap download &amp; local storage: Upon your request, the M3U file is downloaded over HTTPS from the public GitHub RAW URL (raw.githubusercontent.com) and stored locally in Room as "VİP" (soyken://central-github-m3u).</li>
-            <li>Automatic and manual updates: While "VİP" remains installed, the app checks for changes on launch, on foreground return (minimum 6-hour interval), via periodic WorkManager background sync (~6 hours), and on manual tap using ETag, Last-Modified, and SHA-256 checks.</li>
-            <li>No identity identifiers sent: GitHub requests use a dedicated isolated HTTPS client separate from Smart Connect 2.0 and never transmit your Google account, Firebase UID, email address, or device ID.</li>
-            <li>Stopping updates: Removing the "VİP" playlist cancels pending background updates and clears local sync metadata.</li>
-            <li>Third-party hosting &amp; content notice: GitHub servers and CDN infrastructure may process your IP address and standard HTTP connection metadata under GitHub's privacy policy. The central M3U file is publicly hosted; only content authorized for distribution should be used.</li>
-          </ul>
-        </section>
-
-        <section id="en-smart-connect" class="section-card">
-          <div class="section-header">
-            <span class="section-num">6</span>
-            <h3>Soyken Smart Connect 2.0 and DNS Privacy</h3>
-          </div>
-          <p>Soyken Smart Connect 2.0 performs automatic DNS speed benchmarking and automatic fallback switching between DNS providers to improve media playback startup and stability without using a VPN or proxy.</p>
-          <ul>
-            <li>Active DNS providers verified in source code: Android SYSTEM DNS; encrypted DoH/DoT-first providers Cloudflare, Google, Quad9, and AdGuard Unfiltered DNS; and classic UDP/TCP 53 fallback-only providers Comodo and OpenDNS.</li>
-            <li>Encrypted DNS priority &amp; classic fallback: Encrypted DNS (DoH and DoT) is always prioritized. Classic DNS (Comodo / OpenDNS over UDP/TCP 53) is used only when encrypted providers are temporarily unreachable, and never on TLS verification errors.</li>
-            <li>VPN &amp; Android Private DNS protection: Whenever an active VPN or Android Private DNS is detected (or for local/LAN domains), external DNS providers are automatically disabled and only Android SYSTEM DNS is used.</li>
-            <li>Query scope &amp; external providers: Only media server hostnames are resolved; full stream URLs, usernames, passwords, tokens, or cookies are never stored in the DNS cache. External DNS providers queried may process your IP address and DNS lookup metadata under their own privacy policies.</li>
-          </ul>
-        </section>
-
-        <section id="en-support-email" class="section-card">
-          <div class="section-header">
-            <span class="section-num">7</span>
-            <h3>Feature Requests &amp; Suggestions and Issue Reporting</h3>
-          </div>
-          <p>Both "İstek &amp; Öneri" (Feature Requests &amp; Suggestions) and "Sorun Bildir" (Issue Reporting) operate as user-initiated email flows using Android ACTION_SENDTO (mailto:polazmaison@gmail.com). The app does not send emails silently via a backend mail server; it prepares a draft in your own email app and sends it only if you confirm. On devices without an email client (such as Android TV), a clipboard copy alternative is provided.</p>
-          <ul>
-            <li>Feature Requests &amp; Suggestions draft: Includes only your selected request type (Channel request, Movie request, Series request, Feature suggestion, Other), the subject/content title you enter, optional additional notes, and the app version. Personal account info, Firebase UID, device model, device IDs, and M3U URLs are not included.</li>
-            <li>Issue Reporting draft: Includes your selected issue type, optional note, selected channel metadata (channel number, name, category, local record ID, and cleaned stream URL), playlist name, detected duplicate channels, active player error text, app version, device manufacturer/model, Android version, and timestamp. You can review or edit all fields in your email app before sending.</li>
-            <li>Purpose of processing: Support emails you voluntarily send to polazmaison@gmail.com are used solely to review, troubleshoot, and respond to your inquiry.</li>
+            <li>The optional central VİP M3U list is downloaded and updated over HTTPS from GitHub only when you choose to install it, without sending personal identifiers.</li>
+            <li>Smart Connect prioritizes encrypted DNS (DoH/DoT) to speed up playback, resolves only media server hostnames, and automatically defers to System DNS when a VPN or Android Private DNS is active.</li>
           </ul>
         </section>
 
         <section id="en-permissions" class="section-card">
           <div class="section-header">
-            <span class="section-num">8</span>
+            <span class="section-num">5</span>
             <h3>App Permissions</h3>
           </div>
-          <p>Soyken Play requests only the Android permissions required for core functionality and does not request location, camera, microphone, contacts, or broad storage permissions.</p>
-          <ul>
-            <li>INTERNET: Streaming user-added media, connecting to Firebase services and Google Play subscription verification, downloading the optional centralized VİP M3U list, and Smart Connect DNS resolution.</li>
-            <li>ACCESS_NETWORK_STATE: Detecting network connectivity, offline states, and active VPN / Android Private DNS configurations.</li>
-            <li>POST_NOTIFICATIONS: Delivering user-scheduled program reminders and media playback notifications.</li>
-            <li>VIBRATE: Providing vibration feedback for scheduled program reminder notifications.</li>
-            <li>WAKE_LOCK: Keeping the screen and playback engine active during video playback.</li>
-          </ul>
+          <p>The app uses only permissions essential to playback: internet and network state, reminder notifications, vibration, and keeping the screen awake during video playback. Location, camera, microphone, and contacts are never requested.</p>
         </section>
 
-        <section id="en-security-retention" class="section-card">
+        <section id="en-control-security" class="section-card">
           <div class="section-header">
-            <span class="section-num">9</span>
-            <h3>Data Security and Retention</h3>
+            <span class="section-num">6</span>
+            <h3>Your Control and Security</h3>
           </div>
-          <p>Firebase Authentication, Firestore, Realtime Database, Cloud Functions, Google Play Billing verification, and centralized GitHub M3U downloads use HTTPS/TLS in transit. However, user-added unencrypted HTTP media streams and rare classic UDP/TCP 53 DNS fallback lookups may be unencrypted. Live cloud backend configurations (Cloud Shell / deployed Firebase environment) may operate independently of client builds.</p>
-          <ul>
-            <li>Local Room database &amp; app preferences: Retained on your device until you delete them, clear app data, or uninstall the app. The local Premium offline cache is valid for up to 24 hours and is cleared on sign-out.</li>
-            <li>Firebase Authentication, Firestore subscription &amp; RTDN records: Retained within Firebase / Google Cloud infrastructure to maintain authentication, subscription entitlements, and anti-replay protection; no automated TTL expiration is currently configured in source code.</li>
-            <li>Watch Party data: When a room closes, live Realtime Database playback and presence data are removed (sync events are capped at the latest 50 while active). Closed Firestore room and message documents do not currently have an automated deletion TTL configured in source code.</li>
-            <li>Cloud Functions logs: Operational and security logs (with raw tokens/keys redacted; may include UID, status codes, and token hash prefixes) follow default Google Cloud Logging retention settings.</li>
-            <li>Support emails: Messages voluntarily sent to polazmaison@gmail.com are retained only as long as needed to handle and follow up on your support request.</li>
-          </ul>
-        </section>
-
-        <section id="en-rights-contact" class="section-card">
-          <div class="section-header">
-            <span class="section-num">10</span>
-            <h3>User Privacy Rights and Contact</h3>
-          </div>
-          <p>You may delete your local playlists, favorites, reminders, and preferences at any time inside the app or via Android system settings, sign out of your Google account in the app, and manage or cancel subscriptions via Google Play.</p>
-          <ul>
-            <li>Current release scope: Soyken Play v40.0 does not currently provide an in-app automated account deletion flow or automated account deletion backend.</li>
-            <li>Privacy inquiries &amp; requests: To ask questions about your data or request manual review, correction, or removal of cloud records associated with your account, please contact us by email.</li>
-            <li>Contact email: polazmaison@gmail.com</li>
-            <li>Media &amp; copyright notice: Soyken Play is a media player; users are responsible for using only lawful content that they are authorized to access or distribute.</li>
-          </ul>
+          <p>Cloud communications are protected with HTTPS/TLS. You can delete your local playlists and preferences anytime in the app or device settings, sign out of your account, and manage subscriptions through Google Play.</p>
         </section>
       </div>
 
-      <footer class="footer">
-        <div><strong>Soyken Play v40.0</strong> • Last Updated: December 2, 2026</div>
-        <div>Contact: <a href="mailto:polazmaison@gmail.com">polazmaison@gmail.com</a></div>
-      </footer>
+      <footer class="footer">Soyken Play — Privacy Policy</footer>
     </article>
   </main>
 
   <script>
     function setPolicyLanguage(lang) {
-      var target = lang === 'en' ? 'en' : 'tr';
+      var normalized = lang === 'en' ? 'en' : 'tr';
       var trView = document.getElementById('policy-tr');
       var enView = document.getElementById('policy-en');
-      var btnTr = document.getElementById('btn-tr');
-      var btnEn = document.getElementById('btn-en');
+      var trBtn = document.getElementById('btn-tr');
+      var enBtn = document.getElementById('btn-en');
 
-      if (target === 'en') {
+      if (normalized === 'en') {
         trView.classList.remove('active');
         enView.classList.add('active');
-        btnTr.setAttribute('aria-pressed', 'false');
-        btnEn.setAttribute('aria-pressed', 'true');
+        trBtn.setAttribute('aria-pressed', 'false');
+        enBtn.setAttribute('aria-pressed', 'true');
         document.documentElement.lang = 'en';
-        document.title = 'Soyken Play — Privacy Policy';
       } else {
         enView.classList.remove('active');
         trView.classList.add('active');
-        btnEn.setAttribute('aria-pressed', 'false');
-        btnTr.setAttribute('aria-pressed', 'true');
+        enBtn.setAttribute('aria-pressed', 'false');
+        trBtn.setAttribute('aria-pressed', 'true');
         document.documentElement.lang = 'tr';
-        document.title = 'Soyken Play — Gizlilik Politikası';
       }
     }
 
     (function initLanguage() {
       try {
         var params = new URLSearchParams(window.location.search);
-        var queryLang = (params.get('lang') || '').toLowerCase();
+        var queryLang = params.get('lang');
         if (queryLang === 'en' || queryLang === 'tr') {
           setPolicyLanguage(queryLang);
           return;
         }
-        var browserLang = (navigator.language || '').toLowerCase();
-        if (browserLang.indexOf('en') === 0) {
-          setPolicyLanguage('en');
-        } else {
-          setPolicyLanguage('tr');
-        }
+        var browserLang = (navigator.language || 'tr').toLowerCase();
+        setPolicyLanguage(browserLang.startsWith('en') ? 'en' : 'tr');
       } catch (e) {
         setPolicyLanguage('tr');
       }
